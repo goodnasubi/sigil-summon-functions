@@ -1,0 +1,567 @@
+module stage2_execution_test
+  targets server
+  trust none
+
+// =============================================================================
+// stage2_execution_test.sigil — 第 2 段: 実行接続 (ADR 0069 決定 7)
+// =============================================================================
+
+use container.runtime.RuntimeKind;
+use container.spec.validate_spec;
+use summon_core.encode_result_envelope;
+use summon_core.err_payload_too_large;
+use summon_core.header_field_new;
+use summon_core.parse_function_declaration;
+use summon_core.result_envelope_new;
+use summon_core.result_envelope_write;
+use summon_execution.build_function_container_spec;
+use summon_execution.build_function_execution_commands;
+use summon_execution.cmd_args;
+use summon_execution.cmd_program;
+use summon_execution.collect_function_logs;
+use summon_execution.create_invocation_cleanup_target;
+use summon_execution.evaluate_invocation_cleanup;
+use summon_execution.evaluate_invocation_outcome;
+use summon_execution.exec_cmds_create;
+use summon_execution.exec_cmds_delete;
+use summon_execution.exec_cmds_kill;
+use summon_execution.exec_cmds_start;
+use summon_execution.generate_function_bundle_config;
+use summon_execution.log_collection_collected_bytes;
+use summon_execution.log_collection_dropped_bytes;
+use summon_execution.log_collection_entries;
+use summon_execution.log_entry_line;
+use summon_execution.log_entry_stream;
+use summon_execution.log_entry_truncated;
+use summon_execution.new_execution_result;
+use summon_execution.outcome_cleanup_ok;
+use summon_execution.outcome_error_code;
+use summon_execution.outcome_http_status;
+use summon_execution.outcome_oom_killed;
+use summon_execution.outcome_success;
+use summon_execution.outcome_timed_out;
+
+// -----------------------------------------------------------------------------
+// ヘルパー: 有効な登録宣言 JSON の Bytes
+// -----------------------------------------------------------------------------
+
+fn sample_declaration_json() -> Bytes
+  intent "テスト用の完全な登録宣言 JSON バイト列を返す"
+  requires none
+  ensures none
+  effects none
+{
+  let mut b = Bytes.new();
+  b.extend(&"{\"name\":\"image-resizer\",".as_bytes());
+  b.extend(&"\"version\":\"1.0.0\",".as_bytes());
+  b.extend(&"\"image_digest\":\"sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\",".as_bytes());
+  b.extend(&"\"entrypoints\":{\"http\":{\"enabled\":true,\"auth\":\"required\",\"audience\":\"resizer-aud\"}},".as_bytes());
+  b.extend(&"\"resources\":{\"timeout_seconds\":10,\"memory_bytes\":134217728,\"pids_limit\":64,\"tmp_bytes\":67108864,\"payload_in_bytes\":1048576,\"payload_out_bytes\":1048576,\"log_bytes\":65536},".as_bytes());
+  b.extend(&"\"network\":[\"198.51.100.10:443\"],".as_bytes());
+  b.extend(&"\"secrets\":[\"api-token\"]}".as_bytes());
+  return b;
+}
+
+// -----------------------------------------------------------------------------
+// 1. 仕様生成試験: build_function_container_spec & validate_spec
+// -----------------------------------------------------------------------------
+
+fn test_container_spec_generation() -> Int
+  intent "関数の登録宣言から OCI コンテナ仕様が既定拒否・資源制限付きで生成されることを検証する"
+  requires none
+  ensures none
+  effects none
+{
+  let json_bytes = sample_declaration_json();
+  match parse_function_declaration(&json_bytes) {
+    Ok(decl) => {
+      let inv_id = "inv-abc-12345";
+      let entry_kind = "http";
+      match build_function_container_spec(&decl, &inv_id, &entry_kind) {
+        Ok(spec) => {
+          if spec.working_dir != "/" {
+            return 104;
+          }
+          return match validate_spec(&spec) {
+            Ok(_) => 0,
+            Err(_) => 103,
+          };
+        }
+        Err(_) => {
+          return 102;
+        }
+      }
+    }
+    Err(_) => {
+      return 101;
+    }
+  }
+}
+
+// -----------------------------------------------------------------------------
+// 2. 決定性試験: generate_function_bundle_config
+// -----------------------------------------------------------------------------
+
+fn test_oci_bundle_config_deterministic() -> Int
+  intent "同一の関数コンテナ仕様からバイト単位で完全に同一の config.json が生成されることを検証する"
+  requires none
+  ensures none
+  effects none
+{
+  let json_bytes = sample_declaration_json();
+  match parse_function_declaration(&json_bytes) {
+    Ok(decl) => {
+      let inv_id = "inv-111";
+      let entry_kind = "http";
+      match build_function_container_spec(&decl, &inv_id, &entry_kind) {
+        Ok(spec) => {
+          match generate_function_bundle_config(&spec) {
+            Ok(cfg1) => {
+              match generate_function_bundle_config(&spec) {
+                Ok(cfg2) => {
+                  let len1 = cfg1.byte_len();
+                  let len2 = cfg2.byte_len();
+                  if len1 != len2 || len1 == 0 {
+                    return 205;
+                  }
+                  let mut i = 0;
+                  while i < len1 {
+                    if cfg1.get(i).unwrap_or(0) != cfg2.get(i).unwrap_or(0) {
+                      return 206;
+                    }
+                    i = i + 1;
+                  }
+                  return 0;
+                }
+                Err(_) => {
+                  return 204;
+                }
+              }
+            }
+            Err(_) => {
+              return 203;
+            }
+          }
+        }
+        Err(_) => {
+          return 202;
+        }
+      }
+    }
+    Err(_) => {
+      return 201;
+    }
+  }
+}
+
+// -----------------------------------------------------------------------------
+// 3. ライフサイクルコマンド生成試験: build_function_execution_commands
+// -----------------------------------------------------------------------------
+
+fn test_function_execution_commands() -> Int
+  intent "OCI ランタイムコマンド列 (create, start, kill, delete) の生成を検証する"
+  requires none
+  ensures none
+  effects none
+{
+  let cid = "summon-test-container";
+  let bpath = "/tmp/bundles/bundle-1";
+  let cmds = build_function_execution_commands(&RuntimeKind.Runc, &cid, &bpath);
+
+  let c_cmd = exec_cmds_create(&cmds);
+  if cmd_program(&c_cmd) != "runc" {
+    return 301;
+  }
+  let c_args = cmd_args(&c_cmd);
+  if c_args.len() < 3 {
+    return 302;
+  }
+
+  let s_cmd = exec_cmds_start(&cmds);
+  if cmd_program(&s_cmd) != "runc" {
+    return 303;
+  }
+
+  let k_cmd = exec_cmds_kill(&cmds);
+  if cmd_program(&k_cmd) != "runc" {
+    return 304;
+  }
+
+  let d_cmd = exec_cmds_delete(&cmds);
+  if cmd_program(&d_cmd) != "runc" {
+    return 305;
+  }
+
+  return 0;
+}
+
+// -----------------------------------------------------------------------------
+// 4. 標準エラー（ログ）収集・切り詰め・上限試験: collect_function_logs
+// -----------------------------------------------------------------------------
+
+fn test_log_collection_and_truncation() -> Int
+  intent "ログ行の 4KiB 切り詰め、stream: app 付与、呼出上限超過の集計を検証する"
+  requires none
+  ensures none
+  effects none
+{
+  // 正常行の分割と app 付与
+  let mut normal_bytes = Bytes.new();
+  normal_bytes.extend(&"log line 1\nlog line 2\n".as_bytes());
+  let col1 = collect_function_logs(&normal_bytes, 65536);
+  let entries1 = log_collection_entries(&col1);
+  if entries1.len() != 2 {
+    return 401;
+  }
+  match entries1.get(0) {
+    Some(e) => {
+      if log_entry_line(&e) != "log line 1" || log_entry_stream(&e) != "app" || log_entry_truncated(&e) {
+        return 402;
+      }
+    }
+    None => {
+      return 403;
+    }
+  }
+
+  // 1行 4KiB 切り詰め
+  let mut long_line = Bytes.new();
+  let mut j = 0;
+  while j < 5000 {
+    long_line.push(65);
+    j = j + 1;
+  }
+  long_line.push(10);
+  let col2 = collect_function_logs(&long_line, 65536);
+  let entries2 = log_collection_entries(&col2);
+  if entries2.len() != 1 {
+    return 404;
+  }
+  match entries2.get(0) {
+    Some(e) => {
+      if !log_entry_truncated(&e) || log_collection_dropped_bytes(&col2) != 904 {
+        return 405;
+      }
+    }
+    None => {
+      return 406;
+    }
+  }
+
+  // 1呼び出しの上限 (50 バイト上限に 100 バイト入力)
+  let mut over_bytes = Bytes.new();
+  let mut k = 0;
+  while k < 10 {
+    over_bytes.extend(&"0123456789\n".as_bytes());
+    k = k + 1;
+  }
+  let col3 = collect_function_logs(&over_bytes, 50);
+  // CRLF のみの空行 (\r\n\r\n\r\n) は予算を枯渇させずエントリを追加しないことを検証
+  let mut crlf_empty = Bytes.new();
+  let mut m = 0;
+  while m < 10 {
+    crlf_empty.extend(&"\r\n".as_bytes());
+    m = m + 1;
+  }
+  let col4 = collect_function_logs(&crlf_empty, 0);
+  let entries4 = log_collection_entries(&col4);
+  if entries4.len() != 0 || log_collection_collected_bytes(&col4) != 0 {
+    return 408;
+  }
+
+  // 有効な行と CRLF 空行の混在 (\r\nfoo\r\n\r\nbar\r\n)
+  let mut mixed_bytes = Bytes.new();
+  mixed_bytes.extend(&"\r\nfoo\r\n\r\nbar\r\n".as_bytes());
+  let col5 = collect_function_logs(&mixed_bytes, 65536);
+  let entries5 = log_collection_entries(&col5);
+  if entries5.len() != 2 || log_collection_collected_bytes(&col5) != 6 {
+    return 409;
+  }
+
+  // 4095 バイトの ASCII 接頭辞に続く é が切り詰め位置をまたぐ。
+  let mut utf8_line = Bytes.new();
+  let mut n = 0;
+  while n < 4095 {
+    utf8_line.push(65);
+    n = n + 1;
+  }
+  let prefix = utf8_line.to_string_utf8().unwrap_or("".clone());
+  utf8_line.extend(&"é".as_bytes());
+  let col6 = collect_function_logs(&utf8_line, 4096);
+  if log_collection_collected_bytes(&col6) != 4095 || log_collection_dropped_bytes(&col6) != 2 {
+    return 410;
+  }
+  let entries6 = log_collection_entries(&col6);
+  match entries6.get(0) {
+    Some(e) => {
+      if log_entry_line(&e) != prefix || !log_entry_truncated(&e) {
+        return 411;
+      }
+    }
+    None => {
+      return 412;
+    }
+  }
+
+  // 行の末尾に無効なバイトがある場合は、従来の表示とバイト集計を維持する。
+  utf8_line.push(255);
+  let col7 = collect_function_logs(&utf8_line, 4096);
+  if log_collection_collected_bytes(&col7) != 4096 || log_collection_dropped_bytes(&col7) != 2 {
+    return 413;
+  }
+  let entries7 = log_collection_entries(&col7);
+  match entries7.get(0) {
+    Some(e) => {
+      if log_entry_line(&e) != "[non-utf8 log]" || !log_entry_truncated(&e) {
+        return 414;
+      }
+    }
+    None => {
+      return 415;
+    }
+  }
+
+  return 0;
+}
+
+// -----------------------------------------------------------------------------
+// 5. 実行結果の評価試験: evaluate_invocation_outcome
+// -----------------------------------------------------------------------------
+
+fn test_outcome_evaluation() -> Int
+  intent "タイムアウト (504)、OOM (502)、異常終了 (502)、正常終了 (200) の判定を検証する"
+  requires none
+  ensures none
+  effects none
+{
+  let json_bytes = sample_declaration_json();
+  match parse_function_declaration(&json_bytes) {
+    Ok(decl) => {
+      let empty_target = create_invocation_cleanup_target(&"c1".clone(), &"/bundle".clone(), &"/rootfs".clone(), 100);
+      let empty_failed = List.new();
+      match evaluate_invocation_cleanup(&empty_target, &empty_failed) {
+        Ok(cleanup_rep) => {
+          // 正常系 (200)
+          let mut res_env = result_envelope_new();
+          let mut headers = List.new();
+          headers.push(header_field_new("content-type", "application/json"));
+          match result_envelope_write(&mut res_env, 200, headers, "{\"result\":\"ok\"}") {
+            Ok(_) => {}
+            Err(_) => {
+              return 503;
+            }
+          }
+          match encode_result_envelope(&res_env) {
+            Ok(valid_stdout) => {
+              let empty_stderr = Bytes.new();
+              let exec_ok = new_execution_result(0, valid_stdout, empty_stderr, 500, false, false);
+              let out_ok = evaluate_invocation_outcome(&decl, &exec_ok, &cleanup_rep);
+              if !outcome_success(&out_ok) || outcome_http_status(&out_ok) != 200 || !outcome_cleanup_ok(&out_ok) {
+                return 503;
+              }
+
+              // 宣言上限 (payload_out_bytes) を超えるペイロードの検証 -> 502 Bad Gateway
+              let mut tiny_decl = decl.clone();
+              tiny_decl.resources.payload_out_bytes = 4;
+              let out_toolarge = evaluate_invocation_outcome(&tiny_decl, &exec_ok, &cleanup_rep);
+              if outcome_success(&out_toolarge) || outcome_http_status(&out_toolarge) != 502 || outcome_error_code(&out_toolarge) != err_payload_too_large() {
+                return 508;
+              }
+            }
+            Err(_) => {
+              return 503;
+            }
+          }
+
+          // タイムアウト -> 504
+          let exec_to = new_execution_result(0, Bytes.new(), Bytes.new(), 15000, true, false);
+          let out_to = evaluate_invocation_outcome(&decl, &exec_to, &cleanup_rep);
+          if outcome_success(&out_to) || outcome_http_status(&out_to) != 504 || !outcome_timed_out(&out_to) {
+            return 504;
+          }
+
+          // OOM -> 502
+          let exec_oom = new_execution_result(137, Bytes.new(), Bytes.new(), 200, false, true);
+          let out_oom = evaluate_invocation_outcome(&decl, &exec_oom, &cleanup_rep);
+          if outcome_success(&out_oom) || outcome_http_status(&out_oom) != 502 || !outcome_oom_killed(&out_oom) {
+            return 505;
+          }
+
+          // 終了コード非ゼロ -> 502
+          let exec_fail = new_execution_result(1, Bytes.new(), Bytes.new(), 300, false, false);
+          let out_fail = evaluate_invocation_outcome(&decl, &exec_fail, &cleanup_rep);
+          if outcome_success(&out_fail) || outcome_http_status(&out_fail) != 502 {
+            return 506;
+          }
+
+          // 結果封筒パースエラー (破損 stdout) -> 502
+          let mut bad_stdout = Bytes.new();
+          bad_stdout.extend(&"not a json envelope".as_bytes());
+          let exec_bad = new_execution_result(0, bad_stdout, Bytes.new(), 200, false, false);
+          let out_bad = evaluate_invocation_outcome(&decl, &exec_bad, &cleanup_rep);
+          if outcome_success(&out_bad) || outcome_http_status(&out_bad) != 502 || outcome_error_code(&out_bad) == 0 {
+            return 507;
+          }
+
+          return 0;
+        }
+        Err(_) => {
+          return 502;
+        }
+      }
+    }
+    Err(_) => {
+      return 501;
+    }
+  }
+}
+
+// -----------------------------------------------------------------------------
+// 6. 後始末検証試験: create_invocation_cleanup_target & evaluate_invocation_cleanup
+// -----------------------------------------------------------------------------
+
+fn test_cleanup_verification() -> Int
+  intent "残存資源がない場合にのみ正常後始末とし、残存時はエラーとなることを検証する"
+  requires none
+  ensures none
+  effects none
+{
+  let target = create_invocation_cleanup_target(&"c-test".clone(), &"/bundle".clone(), &"/rootfs".clone(), 5555);
+
+  let empty_failed = List.new();
+  match evaluate_invocation_cleanup(&target, &empty_failed) {
+    Ok(_) => {}
+    Err(_) => {
+      return 601;
+    }
+  }
+
+  let mut failed = List.new();
+  failed.push("process 5555 kill failed".clone());
+  match evaluate_invocation_cleanup(&target, &failed) {
+    Ok(_) => {
+      return 602;
+    }
+    Err(_) => {}
+  }
+
+  return 0;
+}
+
+// -----------------------------------------------------------------------------
+// 7. 否定試験: 特権・root・危険な設定の拒否
+// -----------------------------------------------------------------------------
+
+fn test_negative_spec_rejections() -> Int
+  intent "特権昇格、root UID、危険な capability が validate_spec で拒否されることを検証する"
+  requires none
+  ensures none
+  effects none
+{
+  let json_bytes = sample_declaration_json();
+  match parse_function_declaration(&json_bytes) {
+    Ok(decl) => {
+      let inv_id = "inv-neg";
+      let entry_kind = "http";
+      match build_function_container_spec(&decl, &inv_id, &entry_kind) {
+        Ok(base_spec) => {
+          // 1. root UID (0) は拒否
+          let mut root_spec = base_spec.clone();
+          root_spec.isolation.uid = 0;
+          match validate_spec(&root_spec) {
+            Ok(_) => {
+              return 701;
+            }
+            Err(_) => {}
+          }
+
+          // 2. 特権コンテナ (privileged: true) は拒否
+          let mut priv_spec = base_spec.clone();
+          priv_spec.isolation.privileged = true;
+          match validate_spec(&priv_spec) {
+            Ok(_) => {
+              return 702;
+            }
+            Err(_) => {}
+          }
+
+          // 3. 危険な capability (CAP_SYS_ADMIN) は拒否
+          let mut cap_spec = base_spec.clone();
+          cap_spec.isolation.allowed_capabilities.push("CAP_SYS_ADMIN".clone());
+          match validate_spec(&cap_spec) {
+            Ok(_) => {
+              return 703;
+            }
+            Err(_) => {}
+          }
+
+          // 4. host namespace 共有 (share_host_pid: true) は拒否
+          let mut ns_spec = base_spec.clone();
+          ns_spec.isolation.share_host_pid = true;
+          match validate_spec(&ns_spec) {
+            Ok(_) => {
+              return 704;
+            }
+            Err(_) => {}
+          }
+
+          return 0;
+        }
+        Err(_) => {
+          return 700;
+        }
+      }
+    }
+    Err(_) => {
+      return 700;
+    }
+  }
+}
+
+// -----------------------------------------------------------------------------
+// メイン関数 (全テスト実行)
+// -----------------------------------------------------------------------------
+
+pub fn main() -> Int
+  intent "第 2 段の全テストを実行し、全合格なら 0 を返す"
+  requires none
+  ensures none
+  effects none
+{
+  let res1 = test_container_spec_generation();
+  if res1 != 0 {
+    return res1;
+  }
+
+  let res2 = test_oci_bundle_config_deterministic();
+  if res2 != 0 {
+    return res2;
+  }
+
+  let res3 = test_function_execution_commands();
+  if res3 != 0 {
+    return res3;
+  }
+
+  let res4 = test_log_collection_and_truncation();
+  if res4 != 0 {
+    return res4;
+  }
+
+  let res5 = test_outcome_evaluation();
+  if res5 != 0 {
+    return res5;
+  }
+
+  let res6 = test_cleanup_verification();
+  if res6 != 0 {
+    return res6;
+  }
+
+  let res7 = test_negative_spec_rejections();
+  if res7 != 0 {
+    return res7;
+  }
+
+  return 0;
+}

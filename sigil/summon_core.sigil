@@ -2312,6 +2312,24 @@ pub fn declaration_log(decl: &FunctionDeclaration) -> Int
   return decl.resources.log_bytes;
 }
 
+pub fn declaration_payload_in(decl: &FunctionDeclaration) -> Int
+  intent "宣言の入力ペイロード上限 (バイト) を取得する"
+  requires none
+  ensures none
+  effects none
+{
+  return decl.resources.payload_in_bytes;
+}
+
+pub fn declaration_payload_out(decl: &FunctionDeclaration) -> Int
+  intent "宣言の出力ペイロード上限 (バイト) を取得する"
+  requires none
+  ensures none
+  effects none
+{
+  return decl.resources.payload_out_bytes;
+}
+
 pub fn invocation_id(env: &InvocationEnvelope) -> String
   intent "呼び出し封筒の ID を取得する"
   requires none
