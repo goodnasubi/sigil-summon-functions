@@ -302,6 +302,33 @@ fn test_registration_validation() -> Int
     }
   }
 
+  // 否定試験 10: 不正な HTTP 認証モードの拒否
+  let mut invalid_auth_json = Bytes.new();
+  invalid_auth_json.extend(&"{\"name\":\"test-f\",\"version\":\"v1\",\"image_digest\":\"sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\",\"entrypoints\":{\"http\":{\"enabled\":true,\"auth\":\"requird\"}}}".as_bytes());
+  match parse_function_declaration(&invalid_auth_json) {
+    Ok(_) => {
+      return 187;
+    }
+    Err(code) => {
+      if code != err_invalid_value() {
+        return 188;
+      }
+    }
+  }
+
+  let mut empty_auth_json = Bytes.new();
+  empty_auth_json.extend(&"{\"name\":\"test-f\",\"version\":\"v1\",\"image_digest\":\"sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\",\"entrypoints\":{\"http\":{\"enabled\":true,\"auth\":\"\"}}}".as_bytes());
+  match parse_function_declaration(&empty_auth_json) {
+    Ok(_) => {
+      return 189;
+    }
+    Err(code) => {
+      if code != err_invalid_value() {
+        return 190;
+      }
+    }
+  }
+
   return 0;
 }
 

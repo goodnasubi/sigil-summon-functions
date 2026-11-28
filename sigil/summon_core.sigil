@@ -714,6 +714,9 @@ pub fn parse_function_declaration(data: &Bytes) -> Result<FunctionDeclaration, I
             }
             None => {}
           }
+          if auth != "required" && auth != "none" && auth != "audience" {
+            return Err(err_invalid_value());
+          }
           let mut audience = "";
           match json_get_field_index(&h_fields, &"audience") {
             Some(aud_idx) => {
