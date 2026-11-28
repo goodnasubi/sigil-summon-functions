@@ -779,8 +779,8 @@ pub fn parse_function_declaration(data: &Bytes) -> Result<FunctionDeclaration, I
             }
             None => {}
           }
-          if enabled && cron.byte_len() > 0 {
-            if !validate_cron_syntax(&cron) {
+          if enabled {
+            if cron.byte_len() == 0 || !validate_cron_syntax(&cron) {
               return Err(err_invalid_value());
             }
           }
@@ -1177,7 +1177,7 @@ pub fn parse_invocation_envelope(data: &Bytes, is_async: Bool) -> Result<Invocat
 }
 
 fn json_escape_str(s: &String) -> Bytes
-  intent "文字列を JSON 文字列リテラル用にエスケープしたバイト列に変換する"
+  intent "文字列を JSON 文字列リテラル用にエスケープしたバイト列に変換する (制御文字を含む)"
   requires none
   ensures none
   effects none
@@ -1194,15 +1194,34 @@ fn json_escape_str(s: &String) -> Bytes
         } else if c == 92 {
           res.push(92);
           res.push(92);
-        } else if c == 10 {
+        } else if c == 8 {
           res.push(92);
-          res.push(110);
-        } else if c == 13 {
-          res.push(92);
-          res.push(114);
+          res.push(98);
         } else if c == 9 {
           res.push(92);
           res.push(116);
+        } else if c == 10 {
+          res.push(92);
+          res.push(110);
+        } else if c == 12 {
+          res.push(92);
+          res.push(102);
+        } else if c == 13 {
+          res.push(92);
+          res.push(114);
+        } else if c < 32 {
+          res.push(92);
+          res.push(117);
+          res.push(48);
+          res.push(48);
+          let hi = c / 16;
+          let lo = c % 16;
+          res.push(48 + hi);
+          if lo < 10 {
+            res.push(48 + lo);
+          } else {
+            res.push(87 + lo);
+          }
         } else {
           res.push(c);
         }
@@ -1926,41 +1945,74 @@ pub fn calc_next_cron(cron: &String, current_epoch_sec: Int) -> Result<Int, Int>
       let mut dt = epoch_to_datetime(next_min_sec);
       dt.second = 0;
 
-      // 最大探索ステップ数: 525,600 分 (約 1 年分)
-      let max_steps = 525600;
+      // 最大探索期間: 8 年 (うるう年 2/29 周期を包含しつつ日・時ジャンプで高速走査)
+      let start_year = dt.year;
+      let max_steps = 100000;
       let mut step = 0;
-      while step < max_steps {
+
+      while step < max_steps && dt.year - start_year <= 8 {
         let mon_ok = mask_has_bit(pat.mon_mask, dt.month);
-        if mon_ok {
-          let dom_ok = mask_has_bit(pat.dom_mask, dt.day);
-          let dow_ok = mask_has_bit(pat.dow_mask, dt.day_of_week);
-          if dom_ok && dow_ok {
-            let hour_ok = mask_has_bit(pat.hour_mask, dt.hour);
-            if hour_ok {
-              let min_ok = mask_has_bit(pat.min_mask, dt.minute);
-              if min_ok {
-                return Ok(datetime_to_epoch(&dt));
-              }
+        let dom_ok = mask_has_bit(pat.dom_mask, dt.day);
+        let dow_ok = mask_has_bit(pat.dow_mask, dt.day_of_week);
+
+        if !mon_ok || !dom_ok || !dow_ok {
+          // 月・日・曜日が不一致の場合は翌日 00:00 へジャンプ
+          dt.minute = 0;
+          dt.hour = 0;
+          dt.day = dt.day + 1;
+          dt.day_of_week = (dt.day_of_week + 1) % 7;
+          let dim = days_in_month(dt.year, dt.month);
+          if dt.day > dim {
+            dt.day = 1;
+            dt.month = dt.month + 1;
+            if dt.month > 12 {
+              dt.month = 1;
+              dt.year = dt.year + 1;
             }
           }
-        }
-
-        // 次の 1 分へ進める
-        dt.minute = dt.minute + 1;
-        if dt.minute >= 60 {
-          dt.minute = 0;
-          dt.hour = dt.hour + 1;
-          if dt.hour >= 24 {
-            dt.hour = 0;
-            dt.day = dt.day + 1;
-            dt.day_of_week = (dt.day_of_week + 1) % 7;
-            let dim = days_in_month(dt.year, dt.month);
-            if dt.day > dim {
-              dt.day = 1;
-              dt.month = dt.month + 1;
-              if dt.month > 12 {
-                dt.month = 1;
-                dt.year = dt.year + 1;
+        } else {
+          let hour_ok = mask_has_bit(pat.hour_mask, dt.hour);
+          if !hour_ok {
+            // 時が不一致の場合は次の時 00 分へ進める
+            dt.minute = 0;
+            dt.hour = dt.hour + 1;
+            if dt.hour >= 24 {
+              dt.hour = 0;
+              dt.day = dt.day + 1;
+              dt.day_of_week = (dt.day_of_week + 1) % 7;
+              let dim = days_in_month(dt.year, dt.month);
+              if dt.day > dim {
+                dt.day = 1;
+                dt.month = dt.month + 1;
+                if dt.month > 12 {
+                  dt.month = 1;
+                  dt.year = dt.year + 1;
+                }
+              }
+            }
+          } else {
+            let min_ok = mask_has_bit(pat.min_mask, dt.minute);
+            if min_ok {
+              return Ok(datetime_to_epoch(&dt));
+            }
+            // 分が不一致の場合は次の 1 分へ進める
+            dt.minute = dt.minute + 1;
+            if dt.minute >= 60 {
+              dt.minute = 0;
+              dt.hour = dt.hour + 1;
+              if dt.hour >= 24 {
+                dt.hour = 0;
+                dt.day = dt.day + 1;
+                dt.day_of_week = (dt.day_of_week + 1) % 7;
+                let dim = days_in_month(dt.year, dt.month);
+                if dt.day > dim {
+                  dt.day = 1;
+                  dt.month = dt.month + 1;
+                  if dt.month > 12 {
+                    dt.month = 1;
+                    dt.year = dt.year + 1;
+                  }
+                }
               }
             }
           }

@@ -251,6 +251,33 @@ fn test_registration_validation() -> Int
     }
   }
 
+  // 否定試験 8: schedule.enabled=true で cron が空または欠落
+  let mut sched_empty_cron = Bytes.new();
+  sched_empty_cron.extend(&"{\"name\":\"test-f\",\"version\":\"v1\",\"image_digest\":\"sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\",\"entrypoints\":{\"schedule\":{\"enabled\":true,\"cron\":\"\"}}}".as_bytes());
+  match parse_function_declaration(&sched_empty_cron) {
+    Ok(_) => {
+      return 180;
+    }
+    Err(code) => {
+      if code != err_invalid_value() {
+        return 181;
+      }
+    }
+  }
+
+  let mut sched_no_cron = Bytes.new();
+  sched_no_cron.extend(&"{\"name\":\"test-f\",\"version\":\"v1\",\"image_digest\":\"sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\",\"entrypoints\":{\"schedule\":{\"enabled\":true}}}".as_bytes());
+  match parse_function_declaration(&sched_no_cron) {
+    Ok(_) => {
+      return 182;
+    }
+    Err(code) => {
+      if code != err_invalid_value() {
+        return 183;
+      }
+    }
+  }
+
   return 0;
 }
 
@@ -525,6 +552,33 @@ fn test_envelopes_encoding_and_limits() -> Int
     }
   }
 
+  // 制御文字 (\t, \n, \r 等) を含む結果封筒のエンコードとパース
+  let mut ctrl_env = result_envelope_new();
+  let ctrl_payload = "line1\tvalue\nline2\r\n";
+  match result_envelope_write(&mut ctrl_env, 200, List.new(), ctrl_payload.clone()) {
+    Ok(_) => {}
+    Err(_) => {
+      return 330;
+    }
+  }
+  match encode_result_envelope(&ctrl_env) {
+    Ok(ctrl_bytes) => {
+      match parse_result_envelope(&ctrl_bytes) {
+        Ok(parsed_ctrl) => {
+          if result_payload(&parsed_ctrl) != ctrl_payload {
+            return 331;
+          }
+        }
+        Err(_) => {
+          return 332;
+        }
+      }
+    }
+    Err(_) => {
+      return 333;
+    }
+  }
+
   return 0;
 }
 
@@ -643,6 +697,22 @@ fn test_cron_and_next_run() -> Int
     }
     Err(_) => {
       return 421;
+    }
+  }
+
+  // 時計差し替え試験 6: うるう日スパーススケジュール (0 0 29 2 *)
+  // 基準: 2026-03-01 00:00:00 -> 次回: 2028-02-29 00:00:00 (約 2 年後)
+  let sparse_base_dt = datetime_new(2026, 3, 1, 0, 0, 0, 0);
+  let sparse_base_epoch = datetime_to_epoch(&sparse_base_dt);
+  match calc_next_cron(&"0 0 29 2 *", sparse_base_epoch) {
+    Ok(next_epoch) => {
+      let next_dt = epoch_to_datetime(next_epoch);
+      if datetime_year(&next_dt) != 2028 || datetime_month(&next_dt) != 2 || datetime_day(&next_dt) != 29 || datetime_hour(&next_dt) != 0 || datetime_minute(&next_dt) != 0 {
+        return 422;
+      }
+    }
+    Err(_) => {
+      return 423;
     }
   }
 
