@@ -344,6 +344,45 @@ pub fn log_collection_dropped_bytes(col: &FunctionLogCollection) -> Int
   return col.dropped_bytes;
 }
 
+fn log_utf8_boundary(data: &Bytes, cutoff: Int) -> Int
+  intent "切り詰め位置が UTF-8 継続バイトなら最大 3 バイト戻す"
+  requires none
+  ensures none
+  effects none
+{
+  let mut end = cutoff;
+  let mut byte = data.get(end).unwrap_or(0);
+  while end > cutoff - 3 && byte >= 128 && byte <= 191 {
+    end = end - 1;
+    byte = data.get(end).unwrap_or(0);
+  }
+  return end;
+}
+
+fn log_line_is_utf8(data: &Bytes, start: Int, end: Int, chunk_len: Int) -> Bool
+  intent "ログ行全体を固定サイズ以下の断片で UTF-8 として検証する"
+  requires none
+  ensures none
+  effects none
+{
+  let mut offset = start;
+  while offset < end {
+    let mut chunk_end = end;
+    if end - offset > chunk_len {
+      chunk_end = log_utf8_boundary(&data, offset + chunk_len);
+    }
+    let chunk = data.slice(offset, chunk_end).unwrap_or(Bytes.new());
+    match chunk.to_string_utf8() {
+      Ok(_) => {}
+      Err(_) => {
+        return false;
+      }
+    }
+    offset = chunk_end;
+  }
+  return true;
+}
+
 pub fn collect_function_logs(stderr_data: &Bytes, max_log_bytes: Int) -> FunctionLogCollection
   intent "標準エラーからログ行を切り出し、1 行 4KiB・1 呼び出し上限で安全に包む (成りすまし防止)"
   requires none
@@ -373,20 +412,21 @@ pub fn collect_function_logs(stderr_data: &Bytes, max_log_bytes: Int) -> Functio
 
         // ゼロ長レコード (CRLF のみの空行など) は予算判定・エントリ追加前に破棄する
         if line_len > 0 {
-          let mut was_truncated = false;
+          let was_truncated = line_len > max_line_len;
           let mut actual_take = line_len;
-          if actual_take > max_line_len {
+          if was_truncated {
             actual_take = max_line_len;
-            was_truncated = true;
+            let cutoff = line_start + actual_take;
+            let boundary_take = log_utf8_boundary(&stderr_data, cutoff) - line_start;
+            // 行全体が有効な UTF-8 のときだけ切り詰め位置を戻す。
+            let fits_budget = collected_bytes + boundary_take <= max_log_bytes;
+            if boundary_take < actual_take && fits_budget && log_line_is_utf8(&stderr_data, line_start, line_start + line_len, max_line_len) {
+              actual_take = boundary_take;
+            }
           }
 
           if collected_bytes + actual_take <= max_log_bytes {
-            let mut line_bytes = Bytes.new();
-            let mut b_idx = 0;
-            while b_idx < actual_take {
-              line_bytes.push(stderr_data.get(line_start + b_idx).unwrap_or(0));
-              b_idx = b_idx + 1;
-            }
+            let line_bytes = stderr_data.slice(line_start, line_start + actual_take).unwrap_or(Bytes.new());
             let mut line_str = "[non-utf8 log]";
             match line_bytes.to_string_utf8() {
               Ok(s) => {

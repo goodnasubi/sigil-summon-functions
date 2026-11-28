@@ -278,6 +278,49 @@ fn test_log_collection_and_truncation() -> Int
     return 409;
   }
 
+  // 4095 バイトの ASCII 接頭辞に続く é が切り詰め位置をまたぐ。
+  let mut utf8_line = Bytes.new();
+  let mut n = 0;
+  while n < 4095 {
+    utf8_line.push(65);
+    n = n + 1;
+  }
+  let prefix = utf8_line.to_string_utf8().unwrap_or("".clone());
+  utf8_line.extend(&"é".as_bytes());
+  let col6 = collect_function_logs(&utf8_line, 4096);
+  if log_collection_collected_bytes(&col6) != 4095 || log_collection_dropped_bytes(&col6) != 2 {
+    return 410;
+  }
+  let entries6 = log_collection_entries(&col6);
+  match entries6.get(0) {
+    Some(e) => {
+      if log_entry_line(&e) != prefix || !log_entry_truncated(&e) {
+        return 411;
+      }
+    }
+    None => {
+      return 412;
+    }
+  }
+
+  // 行の末尾に無効なバイトがある場合は、従来の表示とバイト集計を維持する。
+  utf8_line.push(255);
+  let col7 = collect_function_logs(&utf8_line, 4096);
+  if log_collection_collected_bytes(&col7) != 4096 || log_collection_dropped_bytes(&col7) != 2 {
+    return 413;
+  }
+  let entries7 = log_collection_entries(&col7);
+  match entries7.get(0) {
+    Some(e) => {
+      if log_entry_line(&e) != "[non-utf8 log]" || !log_entry_truncated(&e) {
+        return 414;
+      }
+    }
+    None => {
+      return 415;
+    }
+  }
+
   return 0;
 }
 
