@@ -105,11 +105,11 @@ fi
 PRIMARY_RUNTIME="${RUNTIMES[0]}"
 echo "Primary OCI runtime: $PRIMARY_RUNTIME"
 
-# 4. OCI Bundle の構成
+# 4. OCI Bundle の構成 (実行ファイル /app、作業ディレクトリ /)
 BUNDLE_DIR="$TMP_DIR/bundle"
-mkdir -p "$BUNDLE_DIR/rootfs/app" "$BUNDLE_DIR/rootfs/dev" "$BUNDLE_DIR/rootfs/tmp"
-cp "$TMP_DIR/app" "$BUNDLE_DIR/rootfs/app/app"
-chmod 0555 "$BUNDLE_DIR/rootfs/app/app"
+mkdir -p "$BUNDLE_DIR/rootfs/dev" "$BUNDLE_DIR/rootfs/tmp"
+cp "$TMP_DIR/app" "$BUNDLE_DIR/rootfs/app"
+chmod 0555 "$BUNDLE_DIR/rootfs/app"
 
 # chown の試行（非特権環境で UID 65532 への chown が許されない場合は OCI 実行をスキップ）
 if ! CHOWN_ERROR="$(LC_ALL=C chown -R 65532:65532 "$BUNDLE_DIR/rootfs" 2>&1)"; then
@@ -130,7 +130,7 @@ cat << 'JSON_EOF' > "$BUNDLE_DIR/config.json"
       "gid": 65532
     },
     "args": [
-      "/app/app"
+      "/app"
     ],
     "env": [
       "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
@@ -139,7 +139,7 @@ cat << 'JSON_EOF' > "$BUNDLE_DIR/config.json"
       "SUMMON_FUNCTION_VERSION=1.0.0",
       "SUMMON_ENTRY_KIND=http"
     ],
-    "cwd": "/app",
+    "cwd": "/",
     "noNewPrivileges": true,
     "capabilities": {
       "ambient": [],
@@ -176,14 +176,30 @@ cat << 'JSON_EOF' > "$BUNDLE_DIR/config.json"
 }
 JSON_EOF
 
-# 5. コールドスタート起動時間の計測と記録
+# 5. コールドスタート起動時間の計測と記録および厳格な検証
 echo "--- Testing Cold-Start Execution with $PRIMARY_RUNTIME ---"
 COLD_START_BEFORE=$(date +%s%N)
-"$PRIMARY_RUNTIME" run --bundle "$BUNDLE_DIR" ctr-summon-e2e > "$TMP_DIR/ctr_stdout.log" 2> "$TMP_DIR/ctr_stderr.log" || true
+if ! "$PRIMARY_RUNTIME" run --bundle "$BUNDLE_DIR" ctr-summon-e2e > "$TMP_DIR/ctr_stdout.log" 2> "$TMP_DIR/ctr_stderr.log"; then
+  echo "Error: OCI runtime $PRIMARY_RUNTIME execution failed" >&2
+  cat "$TMP_DIR/ctr_stderr.log" >&2
+  exit 1
+fi
 COLD_START_AFTER=$(date +%s%N)
 COLD_START_MS=$(( (COLD_START_AFTER - COLD_START_BEFORE) / 1000000 ))
 echo "Cold-start invocation duration: ${COLD_START_MS} ms"
 echo "Container stdout: $(cat "$TMP_DIR/ctr_stdout.log")"
 echo "Container stderr: $(cat "$TMP_DIR/ctr_stderr.log")"
+
+CTR_STDOUT="$(cat "$TMP_DIR/ctr_stdout.log")"
+CTR_STDERR="$(cat "$TMP_DIR/ctr_stderr.log")"
+
+if ! echo "$CTR_STDOUT" | grep -q '"status_code":200'; then
+  echo "Error: Container result envelope does not contain status_code:200" >&2
+  exit 1
+fi
+if ! echo "$CTR_STDERR" | grep -q "function executed successfully"; then
+  echo "Error: Container function log missing from stderr" >&2
+  exit 1
+fi
 
 echo "=== All Stage 2 Runtime E2E verification completed successfully! ==="
