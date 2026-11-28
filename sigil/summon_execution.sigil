@@ -1,0 +1,561 @@
+module summon_execution
+  targets server
+  trust none
+
+// =============================================================================
+// summon_execution.sigil — 第 2 段: 実行接続 (ADR 0069 決定 1, 2, 3, 5, 7)
+// =============================================================================
+
+use container.error.ContainerError;
+use container.oci_spec.generate_oci_config_json;
+use container.runtime.CleanupReport;
+use container.runtime.CleanupTarget;
+use container.runtime.LifecycleAction;
+use container.runtime.RuntimeCommand;
+use container.runtime.RuntimeKind;
+use container.runtime.build_runtime_command;
+use container.runtime.evaluate_cleanup_outcome;
+use container.runtime.plan_forced_cleanup;
+use container.spec.ContainerSpec;
+use container.spec.EgressRule;
+use container.spec.RestartPolicy;
+use container.spec.default_secure_isolation;
+use container.spec.new_container_spec_full;
+use container.spec.new_egress_rule;
+use container.spec.new_env_var;
+use container.spec.new_mount;
+use container.spec.new_resources;
+use container.spec.new_secret_file;
+use container.spec.validate_spec;
+use container.state.new_instance_record;
+use summon_core.FunctionDeclaration;
+use summon_core.ResultEnvelope;
+use summon_core.declaration_log;
+use summon_core.declaration_memory;
+use summon_core.declaration_pids;
+use summon_core.declaration_timeout;
+use summon_core.declaration_tmp;
+use summon_core.parse_result_envelope;
+use summon_core.result_status;
+
+// =============================================================================
+// 1. コンテナ仕様の生成 (ADR 0069 決定 1, 3)
+// =============================================================================
+
+fn parse_host_port(target: &String) -> Option<EgressRule>
+  intent "ホスト:ポート形式の文字列から EgressRule を生成する (ポート未指定時は 443)"
+  requires none
+  ensures none
+  effects none
+{
+  let bytes = target.as_bytes();
+  let len = bytes.byte_len();
+  let mut colon_pos = -1;
+  let mut i = 0;
+  while i < len {
+    if bytes.get(i).unwrap_or(0) == 58 {
+      colon_pos = i;
+    }
+    i = i + 1;
+  }
+
+  if colon_pos < 0 {
+    return Some(new_egress_rule(target.clone(), 443, "tcp".clone()));
+  }
+
+  let mut host_bytes = Bytes.new();
+  let mut h_idx = 0;
+  while h_idx < colon_pos {
+    host_bytes.push(bytes.get(h_idx).unwrap_or(0));
+    h_idx = h_idx + 1;
+  }
+
+  let mut host_str = "";
+  match host_bytes.to_string_utf8() {
+    Ok(s) => {
+      host_str = s;
+    }
+    Err(_) => {
+      return None;
+    }
+  }
+
+  let mut port_val = 0;
+  let mut j = colon_pos + 1;
+  if j >= len {
+    return None;
+  }
+  while j < len {
+    let b = bytes.get(j).unwrap_or(0);
+    if b < 48 || b > 57 {
+      return None;
+    }
+    port_val = port_val * 10 + (b - 48);
+    j = j + 1;
+  }
+  if port_val < 1 || port_val > 65535 {
+    return None;
+  }
+
+  return Some(new_egress_rule(host_str, port_val, "tcp".clone()));
+}
+
+pub fn build_function_container_spec(decl: &FunctionDeclaration, invocation_id: &String, entry_kind: &String) -> Result<ContainerSpec, ContainerError>
+  intent "関数の登録宣言と呼び出し情報から、純 Sigil・既定拒否の ContainerSpec を構築し検証する"
+  requires none
+  ensures none
+  effects none
+{
+  // 1. 環境変数 (ADR 0069 決定 1: 呼び出しコンテキスト情報)
+  let mut env_vars = List.new();
+  env_vars.push(new_env_var("SUMMON_INVOCATION_ID".clone(), invocation_id.clone()));
+  env_vars.push(new_env_var("SUMMON_FUNCTION_NAME".clone(), decl.name.clone()));
+  env_vars.push(new_env_var("SUMMON_FUNCTION_VERSION".clone(), decl.version.clone()));
+  env_vars.push(new_env_var("SUMMON_ENTRY_KIND".clone(), entry_kind.clone()));
+
+  // 2. 引数: ADR 0035 の静的 ELF `/app`
+  let mut args = List.new();
+  args.push("/app".clone());
+
+  // 3. 隔離プロファイル (ADR 0053 決定 3, ADR 0069 決定 3)
+  // 非 root (65532:65532), 特権禁止, host 共有なし, rootfs 読取専用, capability 全 drop, default seccomp
+  let isolation = default_secure_isolation();
+
+  // 4. 資源上限 (ADR 0069 決定 3)
+  let resources = new_resources(declaration_memory(&decl), 100000, declaration_pids(&decl), declaration_tmp(&decl), declaration_log(&decl));
+
+  // 5. ネットワークと外向き規則 (ADR 0069 決定 3: 既定は遮断、宣言した宛先のみ許可)
+  let network_enabled = decl.network.len() > 0;
+  let mut egress_rules = List.new();
+  let mut e_idx = 0;
+  while e_idx < decl.network.len() {
+    match decl.network.get(e_idx) {
+      Some(dest) => {
+        match parse_host_port(&dest) {
+          Some(rule) => {
+            egress_rules.push(rule);
+          }
+          None => {}
+        }
+      }
+      None => {}
+    }
+    e_idx = e_idx + 1;
+  }
+
+  // 6. マウント: 一時領域 (/tmp)
+  let mut mounts = List.new();
+  mounts.push(new_mount("/var/tmp".clone(), "/tmp".clone(), false, "tmpfs".clone()));
+
+  // 7. 秘密情報: ファイル渡し (ADR 0069 決定 2)
+  let mut secrets = List.new();
+  let mut s_idx = 0;
+  while s_idx < decl.secrets.len() {
+    match decl.secrets.get(s_idx) {
+      Some(sec_name) => {
+        let mut mount_path_bytes = Bytes.new();
+        mount_path_bytes.extend(&"/run/secrets/".as_bytes());
+        mount_path_bytes.extend(&sec_name.as_bytes());
+        let mut mount_path = "/run/secrets/file";
+        match mount_path_bytes.to_string_utf8() {
+          Ok(p) => {
+            mount_path = p;
+          }
+          Err(_) => {}
+        }
+        secrets.push(new_secret_file(sec_name.clone(), mount_path));
+      }
+      None => {}
+    }
+    s_idx = s_idx + 1;
+  }
+
+  // 8. 再起動ポリシー: No (ADR 0069 決定 1: 1 呼び出し使い捨て)
+  let spec = new_container_spec_full(decl.image_digest.clone(), args, env_vars, "/app".clone(), isolation, resources, network_enabled, List.new(), egress_rules, List.new(), mounts, secrets, RestartPolicy.No);
+
+  // 仕様の検証 (ADR 0053 決定 3 の既定拒否に準拠)
+  return match validate_spec(&spec) {
+    Ok(_) => Ok(spec),
+    Err(e) => Err(e),
+  };
+}
+
+pub fn generate_function_bundle_config(spec: &ContainerSpec) -> Result<Bytes, ContainerError>
+  intent "コンテナ仕様から決定的な OCI runtime-spec (config.json) のバイト列を生成する"
+  requires none
+  ensures none
+  effects none
+{
+  let json_str = generate_oci_config_json(&spec)?;
+  return Ok(json_str.as_bytes());
+}
+
+// =============================================================================
+// 2. OCI ランタイムコマンドの生成 (ADR 0069 決定 1, 7)
+// =============================================================================
+
+pub struct FunctionExecutionCommands {
+  create_cmd: RuntimeCommand,
+  start_cmd: RuntimeCommand,
+  kill_cmd: RuntimeCommand,
+  delete_cmd: RuntimeCommand,
+}
+
+pub fn build_function_execution_commands(runtime_kind: &RuntimeKind, container_id: &String, bundle_path: &String) -> FunctionExecutionCommands
+  intent "OCI ランタイムのライフサイクルコマンド列 (create, start, kill, delete) を構築する"
+  requires none
+  ensures none
+  effects none
+{
+  let empty_root = "";
+  let c_cmd = build_runtime_command(&runtime_kind, &empty_root, &LifecycleAction.Create, &container_id, &bundle_path);
+  let s_cmd = build_runtime_command(&runtime_kind, &empty_root, &LifecycleAction.Start, &container_id, &bundle_path);
+  let k_cmd = build_runtime_command(&runtime_kind, &empty_root, &LifecycleAction.Kill(9), &container_id, &bundle_path);
+  let d_cmd = build_runtime_command(&runtime_kind, &empty_root, &LifecycleAction.Delete(true), &container_id, &bundle_path);
+
+  return FunctionExecutionCommands { create_cmd: c_cmd, start_cmd: s_cmd, kill_cmd: k_cmd, delete_cmd: d_cmd };
+}
+
+pub fn cmd_program(cmd: &RuntimeCommand) -> String
+  intent "コマンドの実行ファイル名を取得する"
+  requires none
+  ensures none
+  effects none
+{
+  return cmd.program.clone();
+}
+
+pub fn cmd_args(cmd: &RuntimeCommand) -> List<String>
+  intent "コマンドの引数リストを取得する"
+  requires none
+  ensures none
+  effects none
+{
+  return cmd.args.clone();
+}
+
+pub fn exec_cmds_create(cmds: &FunctionExecutionCommands) -> RuntimeCommand
+  intent "create コマンドを取得する"
+  requires none
+  ensures none
+  effects none
+{
+  return cmds.create_cmd.clone();
+}
+
+pub fn exec_cmds_start(cmds: &FunctionExecutionCommands) -> RuntimeCommand
+  intent "start コマンドを取得する"
+  requires none
+  ensures none
+  effects none
+{
+  return cmds.start_cmd.clone();
+}
+
+pub fn exec_cmds_kill(cmds: &FunctionExecutionCommands) -> RuntimeCommand
+  intent "kill コマンドを取得する"
+  requires none
+  ensures none
+  effects none
+{
+  return cmds.kill_cmd.clone();
+}
+
+pub fn exec_cmds_delete(cmds: &FunctionExecutionCommands) -> RuntimeCommand
+  intent "delete コマンドを取得する"
+  requires none
+  ensures none
+  effects none
+{
+  return cmds.delete_cmd.clone();
+}
+
+// =============================================================================
+// 3. 標準エラー（ログ）の収集と成形 (ADR 0069 決定 5)
+// =============================================================================
+
+pub struct FunctionLogEntry {
+  line: String,
+  stream: String,
+  truncated: Bool,
+}
+
+pub fn log_entry_line(entry: &FunctionLogEntry) -> String
+  intent "ログ行の内容を取得する"
+  requires none
+  ensures none
+  effects none
+{
+  return entry.line.clone();
+}
+
+pub fn log_entry_stream(entry: &FunctionLogEntry) -> String
+  intent "ログ行のストリーム名 ('app') を取得する"
+  requires none
+  ensures none
+  effects none
+{
+  return entry.stream.clone();
+}
+
+pub fn log_entry_truncated(entry: &FunctionLogEntry) -> Bool
+  intent "ログ行が切り詰められたかを取得する"
+  requires none
+  ensures none
+  effects none
+{
+  return entry.truncated;
+}
+
+pub struct FunctionLogCollection {
+  entries: List<FunctionLogEntry>,
+  total_collected_bytes: Int,
+  dropped_bytes: Int,
+}
+
+pub fn log_collection_entries(col: &FunctionLogCollection) -> List<FunctionLogEntry>
+  intent "収集されたログ行の一覧を取得する"
+  requires none
+  ensures none
+  effects none
+{
+  return col.entries.clone();
+}
+
+pub fn log_collection_collected_bytes(col: &FunctionLogCollection) -> Int
+  intent "収集された総バイト数を取得する"
+  requires none
+  ensures none
+  effects none
+{
+  return col.total_collected_bytes;
+}
+
+pub fn log_collection_dropped_bytes(col: &FunctionLogCollection) -> Int
+  intent "上限超過で破棄されたバイト数を取得する"
+  requires none
+  ensures none
+  effects none
+{
+  return col.dropped_bytes;
+}
+
+pub fn collect_function_logs(stderr_data: &Bytes, max_log_bytes: Int) -> FunctionLogCollection
+  intent "標準エラーからログ行を切り出し、1 行 4KiB・1 呼び出し上限で安全に包む (成りすまし防止)"
+  requires none
+  ensures none
+  effects none
+{
+  let mut entries = List.new();
+  let total_len = stderr_data.byte_len();
+  let max_line_len = 4096;
+
+  let mut collected_bytes = 0;
+  let mut dropped_bytes = 0;
+
+  let mut line_start = 0;
+  let mut i = 0;
+
+  while i <= total_len {
+    let is_nl = i < total_len && stderr_data.get(i).unwrap_or(0) == 10;
+    let is_end = i == total_len;
+
+    if is_nl || is_end {
+      if i > line_start {
+        let mut line_len = i - line_start;
+        if line_len > 0 && stderr_data.get(i - 1).unwrap_or(0) == 13 {
+          line_len = line_len - 1;
+        }
+
+        let mut was_truncated = false;
+        let mut actual_take = line_len;
+        if actual_take > max_line_len {
+          actual_take = max_line_len;
+          was_truncated = true;
+        }
+
+        if collected_bytes + actual_take <= max_log_bytes {
+          let mut line_bytes = Bytes.new();
+          let mut b_idx = 0;
+          while b_idx < actual_take {
+            line_bytes.push(stderr_data.get(line_start + b_idx).unwrap_or(0));
+            b_idx = b_idx + 1;
+          }
+          let mut line_str = "[non-utf8 log]";
+          match line_bytes.to_string_utf8() {
+            Ok(s) => {
+              line_str = s;
+            }
+            Err(_) => {}
+          }
+          entries.push(FunctionLogEntry { line: line_str, stream: "app".clone(), truncated: was_truncated });
+          collected_bytes = collected_bytes + actual_take;
+          if was_truncated {
+            dropped_bytes = dropped_bytes + (line_len - actual_take);
+          }
+        } else {
+          dropped_bytes = dropped_bytes + line_len;
+        }
+      }
+      line_start = i + 1;
+    }
+    i = i + 1;
+  }
+
+  return FunctionLogCollection { entries: entries, total_collected_bytes: collected_bytes, dropped_bytes: dropped_bytes };
+}
+
+// =============================================================================
+// 4. 実行結果の評価と資源・時間超過・後始末判定 (ADR 0069 決定 2, 3, 7)
+// =============================================================================
+
+pub struct ExecutionResult {
+  exit_code: Int,
+  stdout_data: Bytes,
+  stderr_data: Bytes,
+  duration_ms: Int,
+  timed_out: Bool,
+  oom_killed: Bool,
+}
+
+pub fn new_execution_result(exit_code: Int, stdout_data: Bytes, stderr_data: Bytes, duration_ms: Int, timed_out: Bool, oom_killed: Bool) -> ExecutionResult
+  intent "ExecutionResult を構築する"
+  requires none
+  ensures none
+  effects none
+{
+  return ExecutionResult { exit_code: exit_code, stdout_data: stdout_data, stderr_data: stderr_data, duration_ms: duration_ms, timed_out: timed_out, oom_killed: oom_killed };
+}
+
+pub struct InvocationOutcome {
+  success: Bool,
+  http_status: Int,
+  error_code: Int,
+  result_envelope: Option<ResultEnvelope>,
+  logs: FunctionLogCollection,
+  duration_ms: Int,
+  timed_out: Bool,
+  oom_killed: Bool,
+  cleanup_ok: Bool,
+}
+
+pub fn outcome_success(out: &InvocationOutcome) -> Bool
+  intent "呼び出しが成功したかを取得する"
+  requires none
+  ensures none
+  effects none
+{
+  return out.success;
+}
+
+pub fn outcome_http_status(out: &InvocationOutcome) -> Int
+  intent "HTTP 状態コードを取得する"
+  requires none
+  ensures none
+  effects none
+{
+  return out.http_status;
+}
+
+pub fn outcome_error_code(out: &InvocationOutcome) -> Int
+  intent "エラーコードを取得する"
+  requires none
+  ensures none
+  effects none
+{
+  return out.error_code;
+}
+
+pub fn outcome_timed_out(out: &InvocationOutcome) -> Bool
+  intent "タイムアウトしたかを取得する"
+  requires none
+  ensures none
+  effects none
+{
+  return out.timed_out;
+}
+
+pub fn outcome_oom_killed(out: &InvocationOutcome) -> Bool
+  intent "OOM キルされたかを取得する"
+  requires none
+  ensures none
+  effects none
+{
+  return out.oom_killed;
+}
+
+pub fn outcome_cleanup_ok(out: &InvocationOutcome) -> Bool
+  intent "後始末が正常に完了したかを取得する"
+  requires none
+  ensures none
+  effects none
+{
+  return out.cleanup_ok;
+}
+
+pub fn outcome_logs(out: &InvocationOutcome) -> FunctionLogCollection
+  intent "ログ収集結果を取得する"
+  requires none
+  ensures none
+  effects none
+{
+  return out.logs.clone();
+}
+
+pub fn evaluate_invocation_outcome(decl: &FunctionDeclaration, exec: &ExecutionResult, cleanup_report: &CleanupReport) -> InvocationOutcome
+  intent "関数の実行結果を評価し、時間・メモリ超過、終了コード、封筒の妥当性、後始末の完全性を判定する"
+  requires none
+  ensures none
+  effects none
+{
+  let timeout_limit_ms = declaration_timeout(&decl) * 1000;
+  let is_timeout = exec.timed_out || exec.duration_ms > timeout_limit_ms;
+  let is_oom = exec.oom_killed || exec.exit_code == 137;
+
+  let logs = collect_function_logs(&exec.stderr_data, declaration_log(&decl));
+  let cleanup_ok = cleanup_report.success && cleanup_report.failed_items.len() == 0;
+
+  // 1. タイムアウト判定 -> 504 Gateway Timeout
+  if is_timeout {
+    return InvocationOutcome { success: false, http_status: 504, error_code: 504, result_envelope: None, logs: logs, duration_ms: exec.duration_ms, timed_out: true, oom_killed: is_oom, cleanup_ok: cleanup_ok };
+  }
+
+  // 2. OOM 判定 -> 502 Bad Gateway
+  if is_oom {
+    return InvocationOutcome { success: false, http_status: 502, error_code: 502, result_envelope: None, logs: logs, duration_ms: exec.duration_ms, timed_out: false, oom_killed: true, cleanup_ok: cleanup_ok };
+  }
+
+  // 3. 終了コード非ゼロ判定 -> 502 Bad Gateway
+  if exec.exit_code != 0 {
+    return InvocationOutcome { success: false, http_status: 502, error_code: 502, result_envelope: None, logs: logs, duration_ms: exec.duration_ms, timed_out: false, oom_killed: false, cleanup_ok: cleanup_ok };
+  }
+
+  // 4. 結果封筒のパースと検証
+  return match parse_result_envelope(&exec.stdout_data) {
+    Ok(env) => InvocationOutcome { success: true, http_status: result_status(&env), error_code: 0, result_envelope: Some(env), logs: logs, duration_ms: exec.duration_ms, timed_out: false, oom_killed: false, cleanup_ok: cleanup_ok },
+    Err(err_code) => InvocationOutcome { success: false, http_status: 502, error_code: err_code, result_envelope: None, logs: logs, duration_ms: exec.duration_ms, timed_out: false, oom_killed: false, cleanup_ok: cleanup_ok },
+  };
+}
+
+// =============================================================================
+// 5. 後始末計画の生成 (ADR 0069 決定 1, 7)
+// =============================================================================
+
+pub fn create_invocation_cleanup_target(container_id: &String, bundle_path: &String, rootfs_path: &String, pid: Int) -> CleanupTarget
+  intent "呼び出し終了時および強制終了後の後始末対象を生成する"
+  requires none
+  ensures none
+  effects none
+{
+  let inst = new_instance_record(container_id.clone(), "".clone(), "".clone(), "Running".clone(), 0);
+  return plan_forced_cleanup(&inst, &bundle_path, &rootfs_path, pid);
+}
+
+pub fn evaluate_invocation_cleanup(target: &CleanupTarget, failed_items: &List<String>) -> Result<CleanupReport, ContainerError>
+  intent "後始末の実行結果を評価し、残存資源がないことを確認する"
+  requires none
+  ensures none
+  effects none
+{
+  return evaluate_cleanup_outcome(&target, &failed_items);
+}

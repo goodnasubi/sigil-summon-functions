@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-sigil_sha=6b150473cc5b854fd2fcf12161f89025b359f756
+sigil_sha=530968314c5049ed3dc56746c6415c9ab1c7013e
+container_sha=6d42183935ffce211e2841da4c175ff58abee8d0
 rust_version=1.100.0
 repo_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 scratch=$(mktemp -d)
@@ -23,6 +24,13 @@ fi
 test "$(git -C "$sigil_root" rev-parse HEAD)" = "$sigil_sha"
 test -z "$(git -C "$sigil_root" status --porcelain --untracked-files=all)"
 
+container_root=${CONTAINER_SOURCE:-"$scratch/container"}
+if [[ -z ${CONTAINER_SOURCE:-} ]]; then
+  fetch_pinned https://github.com/goodnasubi/sigil-container.git "$container_sha" "$container_root"
+fi
+test "$(git -C "$container_root" rev-parse HEAD)" = "$container_sha"
+test -z "$(git -C "$container_root" status --porcelain --untracked-files=all)"
+
 cargo_target=${CARGO_TARGET_DIR:-target}
 if [[ ! -x "$sigil_root/$cargo_target/release/sigil" ]]; then
   cd "$sigil_root"
@@ -37,6 +45,11 @@ root="$scratch/root"
 mkdir -p "$root"
 cp "$repo_root"/sigil/*.sigil "$root/"
 cp "$repo_root/Sigil.toml" "$root/"
+# P5-2 container モジュールを配置
+cp -r "$container_root/container" "$root/"
+if [[ -d "$container_root/db" ]]; then
+  cp -r "$container_root/db" "$root/"
+fi
 
 "$sigil" fmt --check "$repo_root"/sigil/*.sigil
 
@@ -58,3 +71,9 @@ run_entry() {
 }
 
 run_entry stage1_core_test "Stage 1 registration and invocation core"
+run_entry stage2_execution_test "Stage 2 execution connection"
+
+# 実ランタイム (runc / crun) の E2E 統合試験
+if [[ -x "$repo_root/scripts/test_runtime_e2e.sh" ]]; then
+  "$repo_root/scripts/test_runtime_e2e.sh"
+fi
