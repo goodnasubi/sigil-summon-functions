@@ -1655,6 +1655,8 @@ fn apply_cron_token(bytes: &Bytes, mask: Int, tok_start: Int, tok_end: Int, min_
         start_v = v;
         if slash_pos < 0 {
           end_v = v;
+        } else {
+          end_v = allowed_max;
         }
       }
       None => {
@@ -1672,6 +1674,9 @@ fn apply_cron_token(bytes: &Bytes, mask: Int, tok_start: Int, tok_end: Int, min_
     }
     cur_mask = mask_set_bit(cur_mask, norm_val);
     val_idx = val_idx + step;
+  }
+  if cur_mask == mask {
+    return None;
   }
   return Some(cur_mask);
 }
@@ -1705,6 +1710,9 @@ fn parse_cron_field_span(bytes: &Bytes, span: &CronSpan, min_val: Int, max_val: 
     i = i + 1;
   }
 
+  if mask == 0 {
+    return None;
+  }
   return Some(mask);
 }
 
