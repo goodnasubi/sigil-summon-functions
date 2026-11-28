@@ -1449,20 +1449,24 @@ pub struct CronPattern {
   dom_mask: Int,  // 1-31 (bit 1-31)
   mon_mask: Int,  // 1-12 (bit 1-12)
   dow_mask: Int,  // 0-6 (bit 0-6, 0=日)
-  dom_restricted: Bool,
-  dow_restricted: Bool,
+  dom_star: Bool,
+  dow_star: Bool,
 }
 
-fn is_cron_field_restricted(bytes: &Bytes, span: &CronSpan) -> Bool
-  intent "cron フィールドが単独のアスタリスク '*' 以外で制限されているか判定する"
+fn cron_field_has_star(bytes: &Bytes, span: &CronSpan) -> Bool
+  intent "cron フィールドがワイルドカード構文 ('*') を含むか判定する (ステップ付きワイルドカード含む)"
   requires none
   ensures none
   effects none
 {
-  if span.end - span.start == 1 && bytes.get(span.start).unwrap_or(0) == 42 {
-    return false;
+  let mut i = span.start;
+  while i < span.end {
+    if bytes.get(i).unwrap_or(0) == 42 {  // '*'
+      return true;
+    }
+    i = i + 1;
   }
-  return true;
+  return false;
 }
 
 fn pow2(n: Int) -> Int
@@ -1720,10 +1724,10 @@ pub fn parse_cron_pattern(cron: &String) -> Option<CronPattern>
   let dom_m = parse_cron_field_span(&bytes, &s_dom, 1, 31)?;
   let mon_m = parse_cron_field_span(&bytes, &s_mon, 1, 12)?;
   let dow_m = parse_cron_field_span(&bytes, &s_dow, 0, 6)?;
-  let dom_restricted = is_cron_field_restricted(&bytes, &s_dom);
-  let dow_restricted = is_cron_field_restricted(&bytes, &s_dow);
+  let dom_star = cron_field_has_star(&bytes, &s_dom);
+  let dow_star = cron_field_has_star(&bytes, &s_dow);
 
-  return Some(CronPattern { min_mask: min_m, hour_mask: hour_m, dom_mask: dom_m, mon_mask: mon_m, dow_mask: dow_m, dom_restricted: dom_restricted, dow_restricted: dow_restricted });
+  return Some(CronPattern { min_mask: min_m, hour_mask: hour_m, dom_mask: dom_m, mon_mask: mon_m, dow_mask: dow_m, dom_star: dom_star, dow_star: dow_star });
 }
 
 pub fn validate_cron_syntax(cron: &String) -> Bool
@@ -1978,14 +1982,14 @@ pub fn calc_next_cron(cron: &String, current_epoch_sec: Int) -> Result<Int, Int>
         let dom_ok = mask_has_bit(pat.dom_mask, dt.day);
         let dow_ok = mask_has_bit(pat.dow_mask, dt.day_of_week);
 
-        // 標準 cron セマンティクス: DOM と DOW の双方が制限されている場合は OR、片方のみ制限されている場合はそのフィールドで判定
-        let mut day_ok = true;
-        if pat.dom_restricted && pat.dow_restricted {
+        // 標準 cron (Cronie) セマンティクス:
+        // DOM または DOW のいずれかがワイルドカード構文 ('*' または '*/step' など) を含む場合は双方が一致 (AND)
+        // 双方がワイルドカード構文を含まずに制限されている場合はどちらか一方が一致 (OR)
+        let mut day_ok = false;
+        if pat.dom_star || pat.dow_star {
+          day_ok = dom_ok && dow_ok;
+        } else {
           day_ok = dom_ok || dow_ok;
-        } else if pat.dom_restricted {
-          day_ok = dom_ok;
-        } else if pat.dow_restricted {
-          day_ok = dow_ok;
         }
 
         if !mon_ok || !day_ok {

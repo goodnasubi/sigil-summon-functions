@@ -786,6 +786,26 @@ fn test_cron_and_next_run() -> Int
     }
   }
 
+  // 時計差し替え試験 8: ステップ付きワイルドカード指定時の AND セマンティクス (0 0 */1 * 1)
+  // 基準: 2026-11-28 12:00:00 (土曜日) -> 次回: 2026-11-30 00:00:00 (月曜日、DOM/DOW 双方一致)
+  // */1 は毎日該当するが、ワイルドカード構文のため DOW (月曜) との AND マッチとなり、11/29(日) ではなく 11/30(月) になる
+  let step_base_dt = datetime_new(2026, 11, 28, 12, 0, 0, 6);
+  let step_base_epoch = datetime_to_epoch(&step_base_dt);
+  match calc_next_cron(&"0 0 */1 * 1", step_base_epoch) {
+    Ok(next_epoch) => {
+      let next_dt = epoch_to_datetime(next_epoch);
+      if datetime_year(&next_dt) != 2026 || datetime_month(&next_dt) != 11 || datetime_day(&next_dt) != 30 || datetime_hour(&next_dt) != 0 || datetime_minute(&next_dt) != 0 {
+        return 427;
+      }
+      if datetime_dow(&next_dt) != 1 {
+        return 428;
+      }
+    }
+    Err(_) => {
+      return 429;
+    }
+  }
+
   return 0;
 }
 
