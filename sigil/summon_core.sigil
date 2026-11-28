@@ -1573,6 +1573,12 @@ fn apply_cron_token(bytes: &Bytes, mask: Int, tok_start: Int, tok_end: Int, min_
   ensures none
   effects none
 {
+  // 曜日フィールド (0-6) の場合は 7 (日曜) も許容する
+  let mut allowed_max = max_val;
+  if min_val == 0 && max_val == 6 {
+    allowed_max = 7;
+  }
+
   // スラッシュ '/' の位置を探す
   let mut slash_pos = -1;
   let mut i = tok_start;
@@ -1634,7 +1640,7 @@ fn apply_cron_token(bytes: &Bytes, mask: Int, tok_start: Int, tok_end: Int, min_
     }
     let s = s_opt.unwrap_or(0);
     let e = e_opt.unwrap_or(0);
-    if s < min_val || e > max_val || s > e {
+    if s < min_val || e > allowed_max || s > e {
       return None;
     }
     start_v = s;
@@ -1643,16 +1649,12 @@ fn apply_cron_token(bytes: &Bytes, mask: Int, tok_start: Int, tok_end: Int, min_
     let v_opt = parse_sub_int(&bytes, range_start, range_end);
     match v_opt {
       Some(v) => {
-        let mut norm_v = v;
-        if min_val == 0 && max_val == 6 && v == 7 {
-          norm_v = 0;
-        }
-        if norm_v < min_val || norm_v > max_val {
+        if v < min_val || v > allowed_max {
           return None;
         }
-        start_v = norm_v;
+        start_v = v;
         if slash_pos < 0 {
-          end_v = norm_v;
+          end_v = v;
         }
       }
       None => {
@@ -1664,7 +1666,11 @@ fn apply_cron_token(bytes: &Bytes, mask: Int, tok_start: Int, tok_end: Int, min_
   let mut cur_mask = mask;
   let mut val_idx = start_v;
   while val_idx <= end_v {
-    cur_mask = mask_set_bit(cur_mask, val_idx);
+    let mut norm_val = val_idx;
+    if min_val == 0 && max_val == 6 && norm_val == 7 {
+      norm_val = 0;
+    }
+    cur_mask = mask_set_bit(cur_mask, norm_val);
     val_idx = val_idx + step;
   }
   return Some(cur_mask);

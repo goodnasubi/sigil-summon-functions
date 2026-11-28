@@ -653,6 +653,9 @@ fn test_cron_and_next_run() -> Int
   if !validate_cron_syntax(&"0,15,30,45 * * * *") {
     return 403;
   }
+  if !validate_cron_syntax(&"0 0 * * 5-7") {
+    return 408;
+  }
   // 不正な構文の拒否
   if validate_cron_syntax(&"* * * *") {
     return 404;
@@ -665,6 +668,9 @@ fn test_cron_and_next_run() -> Int
   }
   if validate_cron_syntax(&"* 25 * * *") {
     return 407;
+  }
+  if validate_cron_syntax(&"0 0 * * 5-8") {
+    return 409;
   }
 
   // 日時変換テスト: 2026-11-28 12:00:15 UTC (土曜日 = 6)
@@ -803,6 +809,25 @@ fn test_cron_and_next_run() -> Int
     }
     Err(_) => {
       return 429;
+    }
+  }
+
+  // 時計差し替え試験 9: 曜日範囲の日曜別名 (7) 展開試験 (0 0 * * 5-7)
+  // 基準: 2026-11-28 12:00:00 (土曜日) -> 次回: 2026-11-29 00:00:00 (日曜日、別名 7 で一致)
+  let dow7_base_dt = datetime_new(2026, 11, 28, 12, 0, 0, 6);
+  let dow7_base_epoch = datetime_to_epoch(&dow7_base_dt);
+  match calc_next_cron(&"0 0 * * 5-7", dow7_base_epoch) {
+    Ok(next_epoch) => {
+      let next_dt = epoch_to_datetime(next_epoch);
+      if datetime_year(&next_dt) != 2026 || datetime_month(&next_dt) != 11 || datetime_day(&next_dt) != 29 || datetime_hour(&next_dt) != 0 || datetime_minute(&next_dt) != 0 {
+        return 430;
+      }
+      if datetime_dow(&next_dt) != 0 {
+        return 431;
+      }
+    }
+    Err(_) => {
+      return 432;
     }
   }
 
