@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-sigil_sha=530968314c5049ed3dc56746c6415c9ab1c7013e
+sigil_sha=4e1eed938f62aa4bbdca61c4c50faa9d0dc5a9dd
 container_sha=6d42183935ffce211e2841da4c175ff58abee8d0
+herald_sha=c02dd0db5c52d3f5fe455d975c9c11d824b4de42
+herald_db_sha=9483e36f08c35bfc62b3beeb008a531887506037
 rust_version=1.100.0
 repo_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 scratch=$(mktemp -d)
@@ -72,6 +74,18 @@ run_entry() {
 
 run_entry stage1_core_test "Stage 1 registration and invocation core"
 run_entry stage2_execution_test "Stage 2 execution connection"
+
+# 実 herald TCP サーバーと固定版データベースを、専用の試験ルートで使用する。
+herald_root="$scratch/herald"
+herald_db_root="$scratch/herald-db"
+fetch_pinned https://github.com/goodnasubi/sigil-herald-queue.git "$herald_sha" "$herald_root"
+fetch_pinned https://github.com/goodnasubi/sigil-db.git "$herald_db_sha" "$herald_db_root"
+cp "$herald_root"/herald_{client,persistence,queue,server,wire}.sigil "$root/"
+if [[ -d "$root/db" ]]; then
+  mv "$root/db" "$scratch/container-db"
+fi
+cp -r "$herald_db_root/db" "$root/"
+run_entry stage3_entrance_test "Stage 3 entrances and real herald TCP queue"
 
 # 実ランタイム (runc / crun) の E2E 統合試験
 if [[ -x "$repo_root/scripts/test_runtime_e2e.sh" ]]; then

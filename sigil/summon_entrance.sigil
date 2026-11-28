@@ -1,0 +1,718 @@
+module summon_entrance
+  targets server
+  trust none
+
+use herald_client.Client;
+use herald_client.ClientError;
+use herald_wire.Leased;
+use summon_core.ActiveCall;
+use summon_core.AdmissionResult;
+use summon_core.ConcurrencyManager;
+use summon_core.FunctionDeclaration;
+use summon_core.FunctionRegistry;
+use summon_core.ResultEnvelope;
+use summon_core.calc_next_cron;
+use summon_core.concurrency_admit;
+use summon_core.concurrency_manager_new;
+use summon_core.concurrency_release;
+use summon_core.declaration_payload_in;
+use summon_core.encode_invocation_envelope;
+use summon_core.int_to_bytes;
+use summon_core.json_escape_str;
+use summon_core.new_invocation_envelope;
+use summon_core.parse_function_declaration;
+use summon_core.parse_queue_envelope;
+use summon_core.registry_get_active;
+use summon_core.registry_new;
+use summon_core.registry_register;
+use summon_core.registry_set_active_version;
+use summon_core.validate_function_name;
+use summon_execution.InvocationOutcome;
+use summon_execution.outcome_http_status;
+use summon_execution.outcome_success;
+
+pub struct InvocationRecord {
+  id: String,
+  name: String,
+  version: String,
+  entry_type: String,
+  started_at: Int,
+  status: Int,
+}
+
+pub struct Entrance {
+  registry: FunctionRegistry,
+  capacity: ConcurrencyManager,
+  records: List<InvocationRecord>,
+  allow_public_http: Bool,
+}
+
+pub struct PreparedInvocation {
+  declaration: FunctionDeclaration,
+  call: ActiveCall,
+  envelope: Bytes,
+  kind: String,
+}
+
+pub struct ScheduleCursor {
+  next: Int,
+  missed: Int,
+}
+
+pub fn new_entrance(node_limit: Int, function_limit: Int, allow_public_http: Bool) -> Entrance
+  intent "入口の登録表と受付状態を初期化する"
+  requires none
+  ensures none
+  effects none
+{
+  return Entrance { registry: registry_new(), capacity: concurrency_manager_new(node_limit, function_limit), records: List.new(), allow_public_http: allow_public_http };
+}
+
+fn concat(a: &String, b: &String) -> String
+  intent "入口名と audience を組み立てる"
+  requires none
+  ensures none
+  effects none
+{
+  let mut bytes = a.as_bytes();
+  bytes.extend(&b.as_bytes());
+  return bytes.to_string_utf8().unwrap_or("");
+}
+
+pub fn auth_status(request: &HttpRequest, key: &Secret, audience: &String, now: Int) -> Int
+  intent "ADR 0037 で単一の Authorization ヘッダーを検証する"
+  requires none
+  ensures none
+  effects none
+{
+  if audience.byte_len() == 0 || audience == "none" {
+    return 403;
+  }
+  let headers = request.headers();
+  let mut count = 0;
+  let mut i = 0;
+  while i < headers.len() {
+    match headers.get(i) {
+      Some(header) => {
+        if header.name() == "authorization" {
+          count = count + 1;
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  if count != 1 {
+    return 401;
+  }
+  let header = request.header(&"authorization").unwrap_or(Bytes.new());
+  if header.byte_len() <= 7 || header.byte_len() > 1029 || header.get(6).unwrap_or(0) != 32 {
+    return 401;
+  }
+  let scheme = "bearer".as_bytes();
+  let mut j = 0;
+  while j < 6 {
+    let byte = header.get(j).unwrap_or(0);
+    let expected = scheme.get(j).unwrap_or(0);
+    if byte != expected && byte != expected - 32 {
+      return 401;
+    }
+    j = j + 1;
+  }
+  let token = header.slice(7, header.byte_len()).unwrap_or(Bytes.new());
+  return match web.verify_bearer(&key, &audience, &token, now) {
+    Ok(_) => 200,
+    Err(_) => 401,
+  };
+}
+
+pub fn entrance_error(status: Int) -> HttpResponse
+  intent "状態コードごとの定型応答を作る"
+  requires none
+  ensures none
+  effects none
+{
+  let mut response = HttpResponse.new(status, Bytes.new());
+  if status == 429 {
+    response = response.with_header(&"retry-after", &"1".as_bytes());
+  }
+  if status == 401 {
+    return HttpResponse.new(401, "unauthorized".as_bytes()).with_header(&"www-authenticate", &"Bearer".as_bytes()).with_header(&"content-type", &"text/plain; charset=utf-8".as_bytes()).with_header(&"cache-control", &"no-store".as_bytes());
+  }
+  return response;
+}
+
+fn prepare(entrance: &mut Entrance, decl: &FunctionDeclaration, id: String, kind: String, bytes: Bytes, now: Int) -> Result<PreparedInvocation, Int>
+  intent "受付枠を取得し、開始時の版を固定する"
+  requires none
+  ensures none
+  effects none
+{
+  return match concurrency_admit(&mut entrance.capacity, id, &decl.name, &decl.version, now) {
+    AdmissionResult.Accepted(call) => Ok(PreparedInvocation { declaration: decl.clone(), call: call, envelope: bytes, kind: kind }),
+    AdmissionResult.FunctionLimitExceeded(_) => Err(429),
+    AdmissionResult.NodeLimitExceeded(_) => Err(503),
+  };
+}
+
+pub fn prepare_http(entrance: &mut Entrance, request: &HttpRequest, key: &Secret, id: String, now: Int) -> Result<PreparedInvocation, Int>
+  intent "sigix から受けた POST を認証して同期実行に渡す"
+  requires none
+  ensures none
+  effects none
+{
+  let path = request.path();
+  if request.method() != "POST" || path.slice(0, 11).unwrap_or(Bytes.new()) != "/functions/".as_bytes() {
+    return Err(404);
+  }
+  let name = path.slice(11, path.byte_len()).unwrap_or(Bytes.new()).to_string_utf8().unwrap_or("");
+  if !validate_function_name(&name) {
+    return Err(404);
+  }
+  let selected = registry_get_active(&entrance.registry, &name);
+  if selected.is_err() {
+    return Err(404);
+  }
+  let decl = selected?;
+  let http = decl.entrypoints.http.clone();
+  if !http.enabled {
+    return Err(404);
+  }
+  if http.auth == "none" {
+    if !entrance.allow_public_http {
+      return Err(403);
+    }
+  } else {
+    let mut audience = http.audience.clone();
+    if audience == "" {
+      audience = concat(&"summon.", &name);
+    }
+    let status = auth_status(&request, &key, &audience, now);
+    if status != 200 {
+      return Err(status);
+    }
+  }
+  if request.body_len() > declaration_payload_in(&decl) || request.body_len() > 1048576 {
+    return Err(413);
+  }
+  let body = request.body();
+  let media_type = request.header(&"content-type").unwrap_or("application/octet-stream".as_bytes()).to_string_utf8().unwrap_or("application/octet-stream");
+  let env = new_invocation_envelope(id.clone(), "http", media_type, encode_base64(&body).to_string_utf8().unwrap_or(""), false);
+  return prepare(&mut entrance, &decl, id, "http", encode_invocation_envelope(&env), now);
+}
+
+pub fn finish_invocation(entrance: &mut Entrance, invocation: &PreparedInvocation, status: Int, now: Int)
+  intent "受付枠を解放して機密を含まない呼び出し記録を有限に保持する"
+  requires none
+  ensures none
+  effects none
+{
+  concurrency_release(&mut entrance.capacity, &invocation.call);
+  let mut retained = List.new();
+  let mut i = 0;
+  while i < entrance.records.len() {
+    match entrance.records.get(i) {
+      Some(item) => {
+        if item.started_at >= now - 604800 && entrance.records.len() - i < 1024 {
+          retained.push(item.clone());
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  retained.push(InvocationRecord { id: invocation.call.call_id.clone(), name: invocation.declaration.name.clone(), version: invocation.declaration.version.clone(), entry_type: invocation.kind.clone(), started_at: invocation.call.start_at, status: status });
+  entrance.records = retained;
+}
+
+pub fn new_schedule(decl: &FunctionDeclaration, after: Int) -> Result<ScheduleCursor, Int>
+  intent "保存済みの UTC 時刻から定時カーソルを開始する"
+  requires none
+  ensures none
+  effects none
+{
+  let next = calc_next_cron(&decl.entrypoints.schedule.cron, after)?;
+  return Ok(ScheduleCursor { next: next, missed: 0 });
+}
+
+pub fn schedule_tick(entrance: &mut Entrance, cursor: &mut ScheduleCursor, name: &String, id: String, now: Int) -> Result<Option<PreparedInvocation>, Int>
+  intent "過去のスロットを計数し、現在の UTC 分だけを実行対象にする"
+  requires none
+  ensures none
+  effects none
+{
+  let decl = registry_get_active(&entrance.registry, &name)?;
+  if !decl.entrypoints.schedule.enabled {
+    return Ok(None);
+  }
+  let minute = now - now % 60;
+  while cursor.next < minute {
+    cursor.missed = cursor.missed + 1;
+    cursor.next = calc_next_cron(&decl.entrypoints.schedule.cron, cursor.next)?;
+  }
+  if cursor.next != minute {
+    return Ok(None);
+  }
+  cursor.next = calc_next_cron(&decl.entrypoints.schedule.cron, cursor.next)?;
+  let env = new_invocation_envelope(id.clone(), "schedule", "application/octet-stream", "", true);
+  match prepare(&mut entrance, &decl, id, "schedule", encode_invocation_envelope(&env), now) {
+    Ok(call) => {
+      return Ok(Some(call));
+    }
+    Err(status) => {
+      cursor.missed = cursor.missed + 1;
+      return Err(status);
+    }
+  }
+}
+
+fn json_string(output: &mut Bytes, value: &String)
+  intent "JSON の文字列値を追記する"
+  requires none
+  ensures none
+  effects none
+{
+  output.push(34);
+  output.extend(&json_escape_str(&value));
+  output.push(34);
+}
+
+fn list_functions(entrance: &Entrance) -> Bytes
+  intent "登録済みの関数と有効版を返す"
+  requires none
+  ensures none
+  effects none
+{
+  let mut output = "[".as_bytes();
+  let mut i = 0;
+  while i < entrance.registry.functions.len() {
+    match entrance.registry.functions.get(i) {
+      Some(entry) => {
+        if i > 0 {
+          output.push(44);
+        }
+        output.extend(&"{\"name\":".as_bytes());
+        json_string(&mut output, &entry.name);
+        output.extend(&",\"active_version\":".as_bytes());
+        json_string(&mut output, &entry.active_version);
+        output.push(125);
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  output.push(93);
+  return output;
+}
+
+fn list_invocations(entrance: &Entrance, now: Int) -> Bytes
+  intent "保持期間内の実行記録を返す"
+  requires none
+  ensures none
+  effects none
+{
+  let mut output = "[".as_bytes();
+  let mut i = 0;
+  let mut written = false;
+  while i < entrance.records.len() {
+    match entrance.records.get(i) {
+      Some(item) => {
+        if item.started_at >= now - 604800 {
+          if written {
+            output.push(44);
+          }
+          written = true;
+          output.extend(&"{\"id\":".as_bytes());
+          json_string(&mut output, &item.id);
+          output.extend(&",\"name\":".as_bytes());
+          json_string(&mut output, &item.name);
+          output.extend(&",\"version\":".as_bytes());
+          json_string(&mut output, &item.version);
+          output.extend(&",\"entry_type\":".as_bytes());
+          json_string(&mut output, &item.entry_type);
+          output.extend(&",\"started_at\":".as_bytes());
+          output.extend(&int_to_bytes(item.started_at));
+          output.extend(&",\"status\":".as_bytes());
+          output.extend(&int_to_bytes(item.status));
+          output.push(125);
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  output.push(93);
+  return output;
+}
+
+pub fn admin_http(entrance: &mut Entrance, request: &HttpRequest, key: &Secret, now: Int, image_present: fn(&String) -> Bool) -> HttpResponse
+  intent "管理用 audience を検証したうえで登録と記録を操作する"
+  requires none
+  ensures none
+  effects of(image_present)
+{
+  let auth = auth_status(&request, &key, &"summon.admin", now);
+  if auth != 200 {
+    return entrance_error(auth);
+  }
+  let path = request.path();
+  let method = request.method();
+  if method == "GET" && path == "/admin/invocations".as_bytes() {
+    return HttpResponse.new(200, list_invocations(&entrance, now)).with_header(&"content-type", &"application/json".as_bytes());
+  }
+  if path == "/admin/functions".as_bytes() {
+    if method == "GET" {
+      return HttpResponse.new(200, list_functions(&entrance)).with_header(&"content-type", &"application/json".as_bytes());
+    }
+    if method == "POST" {
+      return match parse_function_declaration(&request.body()) {
+        Ok(decl) => register_http(&mut entrance, &decl, image_present),
+        Err(_) => entrance_error(400),
+      };
+    }
+  }
+  if path.slice(0, 17).unwrap_or(Bytes.new()) != "/admin/functions/".as_bytes() {
+    return entrance_error(404);
+  }
+  let name = path.slice(17, path.byte_len()).unwrap_or(Bytes.new()).to_string_utf8().unwrap_or("");
+  if !validate_function_name(&name) {
+    return entrance_error(404);
+  }
+  if method == "PUT" {
+    let version = request.body().to_string_utf8().unwrap_or("");
+    return match registry_set_active_version(&mut entrance.registry, &name, &version) {
+      Ok(_) => entrance_error(204),
+      Err(_) => entrance_error(404),
+    };
+  }
+  if method == "DELETE" {
+    let mut retained = List.new();
+    let mut i = 0;
+    while i < entrance.registry.functions.len() {
+      match entrance.registry.functions.get(i) {
+        Some(entry) => {
+          if entry.name != name {
+            retained.push(entry.clone());
+          }
+        }
+        None => {}
+      }
+      i = i + 1;
+    }
+    if retained.len() == entrance.registry.functions.len() {
+      return entrance_error(404);
+    }
+    entrance.registry.functions = retained;
+    return entrance_error(204);
+  }
+  return entrance_error(404);
+}
+
+pub fn queue_once(entrance: &mut Entrance, client: &mut Client, name: &String, now: Int, execute: fn(&PreparedInvocation) -> Option<InvocationOutcome>) -> Result<Bool, ClientError>
+  intent "取得したジョブを実行してリーストークン付きで ACK または NACK する"
+  requires none
+  ensures none
+  effects of(execute), clock, net.client, task.spawn, task.suspend
+{
+  match registry_get_active(&entrance.registry, &name) {
+    Err(_) => {
+      return Ok(false);
+    }
+    Ok(decl) => {
+      if !decl.entrypoints.queue.enabled {
+        return Ok(false);
+      }
+      let queue = concat(&"summon.", &name);
+      match prepare(&mut entrance, &decl, "", "queue", Bytes.new(), now) {
+        Err(_) => {
+          return Ok(false);
+        }
+        Ok(call) => {
+          let leased = client.dequeue(&queue, decl.resources.timeout_seconds + 15, 0);
+          match leased {
+            Ok(Some(job)) => {
+              return settle_job(&mut entrance, &mut client, &queue, &job, call, now, execute);
+            }
+            Ok(None) => {
+              concurrency_release(&mut entrance.capacity, &call.call);
+              return Ok(false);
+            }
+            Err(error) => {
+              concurrency_release(&mut entrance.capacity, &call.call);
+              return Err(error);
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+fn settle_job(entrance: &mut Entrance, client: &mut Client, queue: &String, job: &Leased, invocation: PreparedInvocation, now: Int, execute: fn(&PreparedInvocation) -> Option<InvocationOutcome>) -> Result<Bool, ClientError>
+  intent "実行結果を記録して配送を確定する"
+  requires none
+  ensures none
+  effects of(execute), clock, net.client, task.spawn, task.suspend
+{
+  let mut call = invocation;
+  let mut status = 400;
+  let mut success = false;
+  match parse_queue_envelope(&job.payload) {
+    Ok(env) => {
+      if env.entry_type == "queue" && queue_payload_fits(&env.payload, declaration_payload_in(&call.declaration)) {
+        call.call.call_id = env.invocation_id.clone();
+        call.envelope = job.payload.clone();
+        status = 503;
+        match execute(&call) {
+          Some(outcome) => {
+            status = outcome_http_status(&outcome);
+            success = outcome_success(&outcome) && outcome.cleanup_ok;
+            if !outcome.cleanup_ok {
+              status = 503;
+            }
+          }
+          None => {}
+        }
+      }
+    }
+    Err(_) => {}
+  }
+  finish_invocation(&mut entrance, &call, status, now);
+  if success {
+    return client.ack(&queue, job.id, &job.lease_token);
+  }
+  return client.nack(&queue, job.id, &job.lease_token, call.declaration.retry_backoff_seconds);
+}
+
+fn register_http(entrance: &mut Entrance, decl: &FunctionDeclaration, image_present: fn(&String) -> Bool) -> HttpResponse
+  intent "宣言を登録する"
+  requires none
+  ensures none
+  effects of(image_present)
+{
+  let http = decl.entrypoints.http.clone();
+  if http.enabled && ((http.auth == "none" && !entrance.allow_public_http) || http.audience == "summon.admin" || decl.name == "admin") {
+    return entrance_error(403);
+  }
+  let queue = decl.entrypoints.queue.clone();
+  if queue.enabled && queue.queue_name != "" && queue.queue_name != concat(&"summon.", &decl.name) {
+    return entrance_error(400);
+  }
+  if !image_present(&decl.image_digest) {
+    return entrance_error(422);
+  }
+  return match registry_register(&mut entrance.registry, &decl) {
+    Ok(_) => entrance_error(201),
+    Err(_) => entrance_error(409),
+  };
+}
+
+fn encode_base64(data: &Bytes) -> Bytes
+  intent "本文のバイト列を標準 Base64 に変換する"
+  requires none
+  ensures none
+  effects none
+{
+  let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/".as_bytes();
+  let mut output = Bytes.new();
+  let mut i = 0;
+  while i < data.byte_len() {
+    let a = data.get(i).unwrap_or(0);
+    let b = data.get(i + 1).unwrap_or(0);
+    let c = data.get(i + 2).unwrap_or(0);
+    output.push(alphabet.get(a >> 2).unwrap_or(0));
+    output.push(alphabet.get((a & 3) << 4 | b >> 4).unwrap_or(0));
+    if i + 1 < data.byte_len() {
+      output.push(alphabet.get((b & 15) << 2 | c >> 6).unwrap_or(0));
+    } else {
+      output.push(61);
+    }
+    if i + 2 < data.byte_len() {
+      output.push(alphabet.get(c & 63).unwrap_or(0));
+    } else {
+      output.push(61);
+    }
+    i = i + 3;
+  }
+  return output;
+}
+
+fn base64_digit(byte: Int) -> Int
+  intent "標準 Base64 の文字を六ビット値に変換する"
+  requires none
+  ensures none
+  effects none
+{
+  if byte >= 65 && byte <= 90 {
+    return byte - 65;
+  }
+  if byte >= 97 && byte <= 122 {
+    return byte - 71;
+  }
+  if byte >= 48 && byte <= 57 {
+    return byte + 4;
+  }
+  if byte == 43 {
+    return 62;
+  }
+  if byte == 47 {
+    return 63;
+  }
+  return -1;
+}
+
+fn decode_base64(data: &Bytes) -> Result<Bytes, Int>
+  intent "結果封筒から正規形の標準 Base64 を復号する"
+  requires none
+  ensures none
+  effects none
+{
+  if data.byte_len() % 4 != 0 {
+    return Err(502);
+  }
+  let mut output = Bytes.new();
+  let mut i = 0;
+  while i < data.byte_len() {
+    let a = base64_digit(data.get(i).unwrap_or(0));
+    let b = base64_digit(data.get(i + 1).unwrap_or(0));
+    let c_byte = data.get(i + 2).unwrap_or(0);
+    let d_byte = data.get(i + 3).unwrap_or(0);
+    if a < 0 || b < 0 {
+      return Err(502);
+    }
+    output.push(a << 2 | b >> 4);
+    if c_byte == 61 {
+      if d_byte == 61 && i + 4 == data.byte_len() && (b & 15) == 0 {
+        return Ok(output);
+      }
+      return Err(502);
+    }
+    let c = base64_digit(c_byte);
+    if c < 0 {
+      return Err(502);
+    }
+    output.push((b & 15) << 4 | c >> 2);
+    if d_byte == 61 {
+      if i + 4 == data.byte_len() && (c & 3) == 0 {
+        return Ok(output);
+      }
+      return Err(502);
+    }
+    let d = base64_digit(d_byte);
+    if d < 0 {
+      return Err(502);
+    }
+    output.push((c & 3) << 6 | d);
+    i = i + 4;
+  }
+  return Ok(output);
+}
+
+fn response_from_envelope(envelope: &ResultEnvelope, max_payload: Int) -> Result<HttpResponse, Int>
+  intent "HTTP 応答に許可されたヘッダーと復号した本文を返す"
+  requires none
+  ensures none
+  effects none
+{
+  if envelope.status_code < 200 {
+    return Err(502);
+  }
+  let body = decode_base64(&envelope.payload.as_bytes())?;
+  if body.byte_len() > max_payload {
+    return Err(502);
+  }
+  let mut response = HttpResponse.new(envelope.status_code, body);
+  let mut i = 0;
+  while i < envelope.headers.len() {
+    match envelope.headers.get(i) {
+      Some(header) => {
+        if header.name == "content-type" || header.name == "cache-control" || header.name == "etag" || header.name == "location" {
+          response = response.with_header(&header.name, &header.value.as_bytes());
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  return Ok(response);
+}
+
+pub fn invocation_http(entrance: &mut Entrance, request: &HttpRequest, key: &Secret, id: String, now: Int, execute: fn(&PreparedInvocation) -> Option<InvocationOutcome>) -> HttpResponse
+  intent "同期 HTTP の受付から結果応答までを一度だけ実行する"
+  requires none
+  ensures none
+  effects of(execute)
+{
+  match prepare_http(&mut entrance, &request, &key, id, now) {
+    Err(status) => {
+      return entrance_error(status);
+    }
+    Ok(call) => {
+      let mut response = entrance_error(503);
+      match execute(&call) {
+        None => {}
+        Some(outcome) => {
+          response = entrance_error(outcome_http_status(&outcome));
+          if !outcome.cleanup_ok {
+            response = entrance_error(503);
+          } else if outcome_success(&outcome) {
+            response = entrance_error(502);
+            match outcome.result_envelope {
+              Some(envelope) => {
+                match response_from_envelope(&envelope, call.declaration.resources.payload_out_bytes) {
+                  Ok(value) => {
+                    response = value;
+                  }
+                  Err(status) => {
+                    response = entrance_error(status);
+                  }
+                }
+              }
+              None => {}
+            }
+          }
+        }
+      }
+      finish_invocation(&mut entrance, &call, response.status(), now);
+      return response;
+    }
+  }
+}
+
+fn queue_payload_fits(encoded: &String, declaration_limit: Int) -> Bool
+  intent "キュー本文を復号して非同期上限と宣言上限を適用する"
+  requires none
+  ensures none
+  effects none
+{
+  return match decode_base64(&encoded.as_bytes()) {
+    Ok(body) => body.byte_len() <= 524288 && body.byte_len() <= declaration_limit,
+    Err(_) => false,
+  };
+}
+
+pub fn scheduled_once(entrance: &mut Entrance, cursor: &mut ScheduleCursor, name: &String, id: String, now: Int, execute: fn(&PreparedInvocation) -> Option<InvocationOutcome>) -> Result<Bool, Int>
+  intent "現在の UTC スロットを実行し、記録して受付枠を解放する"
+  requires none
+  ensures none
+  effects of(execute)
+{
+  match schedule_tick(&mut entrance, &mut cursor, &name, id, now)? {
+    None => {
+      return Ok(false);
+    }
+    Some(call) => {
+      let mut status = 503;
+      match execute(&call) {
+        Some(outcome) => {
+          if outcome.cleanup_ok {
+            status = outcome_http_status(&outcome);
+          }
+        }
+        None => {}
+      }
+      finish_invocation(&mut entrance, &call, status, now);
+      return Ok(true);
+    }
+  }
+}

@@ -575,6 +575,8 @@ pub struct FunctionDeclaration {
   resources: FunctionResources,
   network: List<String>,
   secrets: List<String>,
+  retry_backoff_seconds: Int,
+  retry_max_retries: Int,
 }
 
 // =============================================================================
@@ -935,7 +937,40 @@ pub fn parse_function_declaration(data: &Bytes) -> Result<FunctionDeclaration, I
     None => {}
   }
 
-  return Ok(FunctionDeclaration { name: name, version: version, image_digest: image_digest, entrypoints: Entrypoints { http: http_ep, queue: queue_ep, schedule: schedule_ep }, resources: FunctionResources { timeout_seconds: timeout_sec, memory_bytes: memory, pids_limit: pids, tmp_bytes: tmp, payload_in_bytes: payload_in, payload_out_bytes: payload_out, log_bytes: log }, network: network, secrets: secrets });
+  let mut retry_backoff_seconds = 1;
+  let mut retry_max_retries = 3;
+  match json_get_field_index(&root_fields, &"retry_policy") {
+    Some(idx) => {
+      let fields = json_as_object(&nodes, idx)?;
+      let mut allowed = List.new();
+      allowed.push("backoff_seconds");
+      allowed.push("max_retries");
+      if !json_check_unknown_fields(&fields, &allowed) {
+        return Err(err_unknown_field());
+      }
+      match json_get_field_index(&fields, &"max_retries") {
+        Some(max_idx) => {
+          retry_max_retries = json_as_int(&nodes, max_idx)?;
+          if retry_max_retries < 0 || retry_max_retries > 4294967295 {
+            return Err(err_limit_exceeded());
+          }
+        }
+        None => {}
+      }
+      match json_get_field_index(&fields, &"backoff_seconds") {
+        Some(backoff_idx) => {
+          retry_backoff_seconds = json_as_int(&nodes, backoff_idx)?;
+          if retry_backoff_seconds < 0 || retry_backoff_seconds > 86400 {
+            return Err(err_limit_exceeded());
+          }
+        }
+        None => {}
+      }
+    }
+    None => {}
+  }
+
+  return Ok(FunctionDeclaration { name: name, version: version, image_digest: image_digest, entrypoints: Entrypoints { http: http_ep, queue: queue_ep, schedule: schedule_ep }, resources: FunctionResources { timeout_seconds: timeout_sec, memory_bytes: memory, pids_limit: pids, tmp_bytes: tmp, payload_in_bytes: payload_in, payload_out_bytes: payload_out, log_bytes: log }, network: network, secrets: secrets, retry_backoff_seconds: retry_backoff_seconds, retry_max_retries: retry_max_retries });
 }
 
 // =============================================================================
@@ -1127,8 +1162,35 @@ pub struct InvocationEnvelope {
   is_async: Bool,
 }
 
+pub fn new_invocation_envelope(id: String, kind: String, media_type: String, payload: String, is_async: Bool) -> InvocationEnvelope
+  intent "検証済みの入口データから呼び出し封筒を生成する"
+  requires none
+  ensures none
+  effects none
+{
+  return InvocationEnvelope { invocation_id: id, entry_type: kind, media_type: media_type, payload: payload, is_async: is_async };
+}
+
 pub fn parse_invocation_envelope(data: &Bytes, is_async: Bool) -> Result<InvocationEnvelope, Int>
   intent "呼び出し封筒 JSON をパースし、未知項目と上限 (同期 1 MiB / 非同期 512 KiB) を検証する"
+  requires none
+  ensures none
+  effects none
+{
+  return parse_invocation_with_limit(&data, is_async, false);
+}
+
+pub fn parse_queue_envelope(data: &Bytes) -> Result<InvocationEnvelope, Int>
+  intent "Base64 の膨張を許容してキュー封筒を解釈する"
+  requires none
+  ensures none
+  effects none
+{
+  return parse_invocation_with_limit(&data, true, true);
+}
+
+fn parse_invocation_with_limit(data: &Bytes, is_async: Bool, queue_entry: Bool) -> Result<InvocationEnvelope, Int>
+  intent "入口別の本文上限で呼び出し封筒を解釈する"
   requires none
   ensures none
   effects none
@@ -1170,7 +1232,11 @@ pub fn parse_invocation_envelope(data: &Bytes, is_async: Bool) -> Result<Invocat
   let payload = json_as_str(&nodes, p_idx)?;
 
   let p_len = payload.byte_len();
-  if is_async {
+  if queue_entry {
+    if p_len > (max_payload_async_bytes() + 2) / 3 * 4 {
+      return Err(err_payload_too_large());
+    }
+  } else if is_async {
     if p_len > max_payload_async_bytes() {
       return Err(err_payload_too_large());
     }
@@ -1183,7 +1249,7 @@ pub fn parse_invocation_envelope(data: &Bytes, is_async: Bool) -> Result<Invocat
   return Ok(InvocationEnvelope { invocation_id: invocation_id, entry_type: entry_type, media_type: media_type, payload: payload, is_async: is_async });
 }
 
-fn json_escape_str(s: &String) -> Bytes
+pub fn json_escape_str(s: &String) -> Bytes
   intent "文字列を JSON 文字列リテラル用にエスケープしたバイト列に変換する (制御文字を含む)"
   requires none
   ensures none
@@ -1311,7 +1377,7 @@ pub fn result_envelope_write(env: &mut ResultEnvelope, status: Int, headers: Lis
   return Ok(true);
 }
 
-fn int_to_bytes(n: Int) -> Bytes
+pub fn int_to_bytes(n: Int) -> Bytes
   intent "整数を十進数バイト列に変換する"
   requires none
   ensures none
