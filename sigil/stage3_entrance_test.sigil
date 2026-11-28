@@ -1,0 +1,307 @@
+module stage3_entrance_test
+  targets server
+  trust none
+
+use herald_client.connect;
+use herald_server.default_config;
+use herald_server.listen_on;
+use herald_server.open_hub;
+use herald_server.serve;
+use herald_server.share_hub;
+use herald_server.with_listen;
+use herald_server.with_queue;
+use herald_server.with_test_clock;
+use summon_core.int_to_bytes;
+use summon_core.registry_get_active;
+use summon_entrance.PreparedInvocation;
+use summon_entrance.admin_http;
+use summon_entrance.finish_invocation;
+use summon_entrance.invocation_http;
+use summon_entrance.new_entrance;
+use summon_entrance.new_schedule;
+use summon_entrance.prepare_http;
+use summon_entrance.queue_once;
+use summon_entrance.schedule_tick;
+use summon_execution.InvocationOutcome;
+use summon_execution.create_invocation_cleanup_target;
+use summon_execution.evaluate_invocation_cleanup;
+use summon_execution.evaluate_invocation_outcome;
+use summon_execution.new_execution_result;
+
+fn test_key() -> Secret
+  intent "ADR 0037 の公開試験鍵"
+  requires none
+  ensures none
+  effects none
+{
+  let mut bytes = Bytes.new();
+  let mut i = 0;
+  while i < 32 {
+    bytes.push(i);
+    i = i + 1;
+  }
+  return Secret.from_bytes(bytes);
+}
+
+fn request(line: &String, auth: &String, body: &String) -> Result<HttpRequest, Int>
+  intent "実 HTTP パーサーを通す"
+  requires none
+  ensures none
+  effects none
+{
+  let mut bytes = line.as_bytes();
+  bytes.extend(&" HTTP/1.1\r\nHost: test\r\n".as_bytes());
+  if auth != "" {
+    bytes.extend(&"Authorization: ".as_bytes());
+    bytes.extend(&auth.as_bytes());
+    bytes.extend(&"\r\n".as_bytes());
+  }
+  if body != "" {
+    bytes.extend(&"Content-Length: ".as_bytes());
+    bytes.extend(&int_to_bytes(body.byte_len()));
+    bytes.extend(&"\r\n".as_bytes());
+  }
+  bytes.extend(&"\r\n".as_bytes());
+  bytes.extend(&body.as_bytes());
+  let mut parser = http.parser(&http.default_limits());
+  return match parser.feed(&bytes, 0) {
+    Ok(HttpProgress.Done(req, _)) => Ok(req),
+    _ => Err(90),
+  };
+}
+
+fn image_exists(digest: &String) -> Bool
+  intent "試験 digest の展開を模擬する"
+  requires none
+  ensures none
+  effects none
+{
+  return digest.byte_len() == 71;
+}
+
+fn execute(call: &PreparedInvocation) -> Option<InvocationOutcome>
+  intent "第2段の評価関数に試験用の実行結果を渡す"
+  requires none
+  ensures none
+  effects none
+{
+  let target = create_invocation_cleanup_target(&"test", &"/test", &"/test/rootfs", 0);
+  let failed_items = List.new();
+  match evaluate_invocation_cleanup(&target, &failed_items) {
+    Err(_) => {
+      return None;
+    }
+    Ok(cleanup) => {
+      let stdout = "{\"status_code\":200,\"headers\":[],\"payload\":\"b2s=\"}".as_bytes();
+      let mut code = 0;
+      if call.call.call_id == "failure" {
+        code = 1;
+      }
+      let execution = new_execution_result(code, stdout, Bytes.new(), 1, call.call.call_id == "timeout", false);
+      return Some(evaluate_invocation_outcome(&call.declaration, &execution, &cleanup));
+    }
+  }
+}
+
+fn declaration() -> String
+  intent "入口3種を持つ関数を宣言する"
+  requires none
+  ensures none
+  effects none
+{
+  return "{\"name\":\"echo\",\"version\":\"v1\",\"image_digest\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"entrypoints\":{\"http\":{\"enabled\":true},\"queue\":{\"enabled\":true},\"schedule\":{\"enabled\":true,\"cron\":\"* * * * *\"}},\"resources\":{\"payload_in_bytes\":4},\"retry_policy\":{\"backoff_seconds\":3,\"max_retries\":1}}";
+}
+
+fn http_cases() -> Result<Int, Int>
+  intent "HTTP、管理、容量、および取りこぼしの契約を確認する"
+  requires none
+  ensures none
+  effects none
+{
+  let key = test_key();
+  let mut entrance = new_entrance(2, 1, false);
+  let admin = "Bearer sigil1.AAAAAAAAAGQAAAAAAAABLAAMc3VtbW9uLmFkbWluAAF4.E_A3SNHqWkiP9ewktERUWio2E4T2CdYQo3W9gt6uBaA";
+  let bearer = "bEaReR sigil1.AAAAAAAAAGQAAAAAAAABLAALc3VtbW9uLmVjaG8AAXg.pYjTtMFXZJ4hrKEzj_bYHVOFMCe9du0ioMlPHoIrjo4";
+  let register = request(&"POST /admin/functions", &admin, &declaration())?;
+  let unauth = request(&"GET /admin/functions", &"", &"")?;
+  let wrong = request(&"GET /admin/functions", &bearer, &"")?;
+  if admin_http(&mut entrance, &unauth, &key, 120, image_exists).status() != 401 {
+    return Err(1);
+  }
+  if admin_http(&mut entrance, &wrong, &key, 120, image_exists).status() != 401 {
+    return Err(2);
+  }
+  let valid = request(&"POST /functions/echo", &bearer, &"data")?;
+  if invocation_http(&mut entrance, &valid, &key, "ok", 120, execute).status() != 404 {
+    return Err(3);
+  }
+  if admin_http(&mut entrance, &register, &key, 120, image_exists).status() != 201 {
+    return Err(4);
+  }
+  let invalid = request(&"POST /functions/echo", &"Bearer invalid", &"")?;
+  if invocation_http(&mut entrance, &invalid, &key, "ok", 120, execute).status() != 401 {
+    return Err(5);
+  }
+  let too_big = request(&"POST /functions/echo", &bearer, &"12345")?;
+  if invocation_http(&mut entrance, &too_big, &key, "ok", 120, execute).status() != 413 {
+    return Err(6);
+  }
+  let response = invocation_http(&mut entrance, &valid, &key, "ok", 120, execute);
+  if response.status() != 200 || response.body() != "ok".as_bytes() {
+    return Err(7);
+  }
+  if invocation_http(&mut entrance, &valid, &key, "failure", 120, execute).status() != 502 {
+    return Err(8);
+  }
+  if invocation_http(&mut entrance, &valid, &key, "timeout", 120, execute).status() != 504 {
+    return Err(9);
+  }
+  let running = prepare_http(&mut entrance, &valid, &key, "busy", 120)?;
+  let limited = invocation_http(&mut entrance, &valid, &key, "limited", 120, execute);
+  if limited.status() != 429 || limited.headers().len() != 1 {
+    return Err(10);
+  }
+  finish_invocation(&mut entrance, &running, 200, 120);
+  let mut node = new_entrance(1, 2, false);
+  if admin_http(&mut node, &register, &key, 120, image_exists).status() != 201 {
+    return Err(11);
+  }
+  let full = prepare_http(&mut node, &valid, &key, "full", 120)?;
+  if invocation_http(&mut node, &valid, &key, "limited", 120, execute).status() != 503 {
+    return Err(12);
+  }
+  finish_invocation(&mut node, &full, 200, 120);
+  let mut cursor = new_schedule(&running.declaration, 120)?;
+  let scheduled = schedule_tick(&mut entrance, &mut cursor, &"echo", "cron", 301)?.ok_or(13)?;
+  if cursor.missed != 2 || scheduled.kind != "schedule" {
+    return Err(14);
+  }
+  finish_invocation(&mut entrance, &scheduled, 200, 301);
+  match schedule_tick(&mut entrance, &mut cursor, &"echo", "cron", 320)? {
+    Some(_) => {
+      return Err(15);
+    }
+    None => {}
+  }
+  let records = request(&"GET /admin/invocations", &admin, &"")?;
+  let records_response = admin_http(&mut entrance, &records, &key, 250, image_exists);
+  if records_response.status() != 200 || records_response.body().byte_len() == 0 {
+    return Err(16);
+  }
+  let missing = request(&"PUT /admin/functions/echo", &admin, &"unregistered")?;
+  if admin_http(&mut entrance, &missing, &key, 250, image_exists).status() != 404 {
+    return Err(17);
+  }
+  let activate = request(&"PUT /admin/functions/echo", &admin, &"v1")?;
+  if admin_http(&mut entrance, &activate, &key, 250, image_exists).status() != 204 {
+    return Err(18);
+  }
+  let remove = request(&"DELETE /admin/functions/echo", &admin, &"")?;
+  if admin_http(&mut entrance, &remove, &key, 250, image_exists).status() != 204 {
+    return Err(19);
+  }
+  if invocation_http(&mut entrance, &valid, &key, "deleted", 120, execute).status() != 404 {
+    return Err(42);
+  }
+  let public_declaration = "{\"name\":\"webhook\",\"version\":\"v1\",\"image_digest\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"entrypoints\":{\"http\":{\"enabled\":true,\"auth\":\"none\"}}}";
+  let public_register = request(&"POST /admin/functions", &admin, &public_declaration)?;
+  if admin_http(&mut entrance, &public_register, &key, 120, image_exists).status() != 403 {
+    return Err(43);
+  }
+  return Ok(0);
+}
+
+fn queue_flow(port: Int, time: &Atomic<Int>) -> Result<Int, Int>
+  intent "実 herald TCP で ACK、NACK、バックオフ、DLQ、重複配送を確認する"
+  requires none
+  ensures none
+  effects clock, net.client, task
+{
+  let key = test_key();
+  let mut entrance = new_entrance(2, 1, false);
+  let register = request(&"POST /admin/functions", &"Bearer sigil1.AAAAAAAAAGQAAAAAAAABLAAMc3VtbW9uLmFkbWluAAF4.E_A3SNHqWkiP9ewktERUWio2E4T2CdYQo3W9gt6uBaA", &declaration())?;
+  if admin_http(&mut entrance, &register, &key, 120, image_exists).status() != 201 {
+    return Err(20);
+  }
+  let host = "127.0.0.1";
+  let queue = "summon.echo";
+  let mut client = connect(&host, port, 2000).map_err(|e| 21)?;
+  let success = "{\"invocation_id\":\"ok\",\"entry_type\":\"queue\",\"media_type\":\"text/plain\",\"payload\":\"b2s=\"}".as_bytes();
+  let failure = "{\"invocation_id\":\"failure\",\"entry_type\":\"queue\",\"media_type\":\"text/plain\",\"payload\":\"b2s=\"}".as_bytes();
+  let active = registry_get_active(&entrance.registry, &"echo")?;
+  let retries = active.retry_max_retries;
+  client.enqueue(&queue, success.clone(), 0, retries).map_err(|e| 22)?;
+  client.enqueue(&queue, success, 0, retries).map_err(|e| 23)?;
+  client.enqueue(&queue, failure, 0, retries).map_err(|e| 24)?;
+  let mut i = 0;
+  while i < 3 {
+    if !queue_once(&mut entrance, &mut client, &"echo", 120, execute).map_err(|e| 25)? {
+      return Err(26);
+    }
+    i = i + 1;
+  }
+  let waiting = client.inspect(&queue).map_err(|e| 27)?;
+  if waiting.ready != 0 || waiting.leased != 0 || waiting.delayed != 1 || waiting.dead_lettered != 0 {
+    return Err(28);
+  }
+  if entrance.records.len() != 3 {
+    return Err(29);
+  }
+  time.store(123);
+  if !queue_once(&mut entrance, &mut client, &"echo", 123, execute).map_err(|e| 30)? {
+    return Err(31);
+  }
+  let done = client.inspect(&queue).map_err(|e| 32)?;
+  if done.ready != 0 || done.leased != 0 || done.delayed != 0 || done.dead_lettered != 1 {
+    return Err(33);
+  }
+  return Ok(0);
+}
+
+fn queue_case(port: Int, time: &Atomic<Int>) -> Int
+  intent "TCP シナリオ結果をプロセス試験に渡す"
+  requires none
+  ensures none
+  effects clock, net.client, task
+{
+  return match queue_flow(port, &time) {
+    Ok(code) => code,
+    Err(code) => code,
+  };
+}
+
+pub fn main() -> Int
+  intent "HTTP 契約と実キューへの接続を検証する"
+  requires none
+  ensures none
+  effects clock, fs, net.server, task
+{
+  match http_cases() {
+    Err(code) => {
+      return code;
+    }
+    Ok(_) => {}
+  }
+  let time = Atomic.new(120);
+  let config = with_test_clock(with_listen(with_queue(default_config(), "summon.echo"), "127.0.0.1", 0), time.clone());
+  match open_hub(config) {
+    Err(_) => {
+      return 40;
+    }
+    Ok(hub) => {
+      match listen_on(&hub.config) {
+        Err(_) => {
+          return 41;
+        }
+        Ok(listener) => {
+          let port = listener.local_port();
+          let shared = share_hub(hub);
+          let mut group = List.new();
+          group.push(move || queue_case(port, &time));
+          group.push(move || serve(&listener, &shared));
+          return task.race(group);
+        }
+      }
+    }
+  }
+}
