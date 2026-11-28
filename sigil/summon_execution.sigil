@@ -461,6 +461,8 @@ pub struct ExecutionResult {
   stdout_data: Bytes,
   stderr_data: Bytes,
   duration_ms: Int,
+  cold_start_ms: Int,
+  app_diagnostics: Bool,
   timed_out: Bool,
   oom_killed: Bool,
 }
@@ -471,7 +473,29 @@ pub fn new_execution_result(exit_code: Int, stdout_data: Bytes, stderr_data: Byt
   ensures none
   effects none
 {
-  return ExecutionResult { exit_code: exit_code, stdout_data: stdout_data, stderr_data: stderr_data, duration_ms: duration_ms, timed_out: timed_out, oom_killed: oom_killed };
+  return ExecutionResult { exit_code: exit_code, stdout_data: stdout_data, stderr_data: stderr_data, duration_ms: duration_ms, cold_start_ms: -1, app_diagnostics: false, timed_out: timed_out, oom_killed: oom_killed };
+}
+
+pub fn with_cold_start(execution: ExecutionResult, cold_start_ms: Int) -> ExecutionResult
+  intent "実行ホストが単調時計で計測したコンテナ起動時間を渡す"
+  requires none
+  ensures none
+  effects none
+{
+  let mut measured = execution;
+  measured.cold_start_ms = cold_start_ms;
+  return measured;
+}
+
+pub fn with_app_diagnostics(execution: ExecutionResult) -> ExecutionResult
+  intent "運用者が機密を出さないと確認した関数専用の診断ストリームを観測対象にする"
+  requires none
+  ensures none
+  effects none
+{
+  let mut approved = execution;
+  approved.app_diagnostics = true;
+  return approved;
 }
 
 pub struct InvocationOutcome {
@@ -481,6 +505,8 @@ pub struct InvocationOutcome {
   result_envelope: Option<ResultEnvelope>,
   logs: FunctionLogCollection,
   duration_ms: Int,
+  cold_start_ms: Int,
+  app_diagnostics: Bool,
   timed_out: Bool,
   oom_killed: Bool,
   cleanup_ok: Bool,
@@ -559,22 +585,26 @@ pub fn evaluate_invocation_outcome(decl: &FunctionDeclaration, exec: &ExecutionR
   let is_timeout = exec.timed_out || exec.duration_ms > timeout_limit_ms;
   let is_oom = exec.oom_killed || exec.exit_code == 137;
 
-  let logs = collect_function_logs(&exec.stderr_data, declaration_log(&decl));
+  let mut log_budget = declaration_log(&decl);
+  if log_budget > 65536 {
+    log_budget = 65536;
+  }
+  let logs = collect_function_logs(&exec.stderr_data, log_budget);
   let cleanup_ok = cleanup_report.success && cleanup_report.failed_items.len() == 0;
 
   // 1. タイムアウト判定 -> 504 Gateway Timeout
   if is_timeout {
-    return InvocationOutcome { success: false, http_status: 504, error_code: 504, result_envelope: None, logs: logs, duration_ms: exec.duration_ms, timed_out: true, oom_killed: is_oom, cleanup_ok: cleanup_ok };
+    return InvocationOutcome { success: false, http_status: 504, error_code: 504, result_envelope: None, logs: logs, duration_ms: exec.duration_ms, cold_start_ms: exec.cold_start_ms, app_diagnostics: exec.app_diagnostics, timed_out: true, oom_killed: is_oom, cleanup_ok: cleanup_ok };
   }
 
   // 2. OOM 判定 -> 502 Bad Gateway
   if is_oom {
-    return InvocationOutcome { success: false, http_status: 502, error_code: 502, result_envelope: None, logs: logs, duration_ms: exec.duration_ms, timed_out: false, oom_killed: true, cleanup_ok: cleanup_ok };
+    return InvocationOutcome { success: false, http_status: 502, error_code: 502, result_envelope: None, logs: logs, duration_ms: exec.duration_ms, cold_start_ms: exec.cold_start_ms, app_diagnostics: exec.app_diagnostics, timed_out: false, oom_killed: true, cleanup_ok: cleanup_ok };
   }
 
   // 3. 終了コード非ゼロ判定 -> 502 Bad Gateway
   if exec.exit_code != 0 {
-    return InvocationOutcome { success: false, http_status: 502, error_code: 502, result_envelope: None, logs: logs, duration_ms: exec.duration_ms, timed_out: false, oom_killed: false, cleanup_ok: cleanup_ok };
+    return InvocationOutcome { success: false, http_status: 502, error_code: 502, result_envelope: None, logs: logs, duration_ms: exec.duration_ms, cold_start_ms: exec.cold_start_ms, app_diagnostics: exec.app_diagnostics, timed_out: false, oom_killed: false, cleanup_ok: cleanup_ok };
   }
 
   // 4. 結果封筒のパースと検証 (宣言された payload_out_bytes の超過判定を含む)
@@ -582,12 +612,12 @@ pub fn evaluate_invocation_outcome(decl: &FunctionDeclaration, exec: &ExecutionR
     Ok(env) => {
       let p_out = result_payload(&env);
       if p_out.byte_len() > declaration_payload_out(&decl) {
-        return InvocationOutcome { success: false, http_status: 502, error_code: err_payload_too_large(), result_envelope: None, logs: logs, duration_ms: exec.duration_ms, timed_out: false, oom_killed: false, cleanup_ok: cleanup_ok };
+        return InvocationOutcome { success: false, http_status: 502, error_code: err_payload_too_large(), result_envelope: None, logs: logs, duration_ms: exec.duration_ms, cold_start_ms: exec.cold_start_ms, app_diagnostics: exec.app_diagnostics, timed_out: false, oom_killed: false, cleanup_ok: cleanup_ok };
       }
-      return InvocationOutcome { success: true, http_status: result_status(&env), error_code: 0, result_envelope: Some(env), logs: logs, duration_ms: exec.duration_ms, timed_out: false, oom_killed: false, cleanup_ok: cleanup_ok };
+      return InvocationOutcome { success: true, http_status: result_status(&env), error_code: 0, result_envelope: Some(env), logs: logs, duration_ms: exec.duration_ms, cold_start_ms: exec.cold_start_ms, app_diagnostics: exec.app_diagnostics, timed_out: false, oom_killed: false, cleanup_ok: cleanup_ok };
     }
     Err(err_code) => {
-      return InvocationOutcome { success: false, http_status: 502, error_code: err_code, result_envelope: None, logs: logs, duration_ms: exec.duration_ms, timed_out: false, oom_killed: false, cleanup_ok: cleanup_ok };
+      return InvocationOutcome { success: false, http_status: 502, error_code: err_code, result_envelope: None, logs: logs, duration_ms: exec.duration_ms, cold_start_ms: exec.cold_start_ms, app_diagnostics: exec.app_diagnostics, timed_out: false, oom_killed: false, cleanup_ok: cleanup_ok };
     }
   }
 }

@@ -21,3 +21,13 @@ Serverless function platform (AWS Lambda-like) on Sigil
 定時起動は UTC の 1 分単位で、ホストから `scheduled_once` を呼ぶ。過去のスロットは `ScheduleCursor.missed` に加算し、現在のスロットだけを実行する。キューと定時起動では重複を許容し、関数は冪等にする。
 
 現在の管理状態、呼び出し記録、定時カーソルはメモリ上に保持する。実行アダプターへの接続と、再起動をまたぐ管理状態・カーソルの永続化が配備に必要になる。第2段の既存コードには OCI コマンド生成と結果評価があり、本番用の起動・停止・後始末を行う呼び出し口は提供されていない。`scripts/check.sh` の第3段試験はこの境界で実行結果を差し替え、実際の herald TCP サーバーを使用する。
+
+## 第4段の観測
+
+HTTP、キュー、定時起動と管理 API は、`Entrance.observation` に構造化ログと累積メトリクスを記録する。ログの `component` は `sigil-summon-functions`。HTTP・定時の呼び出し ID はホスト生成の値を渡す。キューのログには herald の配送 ID を使う。固定版 herald のリースには信頼済みの trace メタデータ欄がないため、現行入口の `trace_id` は省略する。
+
+実行アダプターは、単調時計で計測したコンテナ起動時間を `with_cold_start` で結果に付加できる。実行時間は既存の `ExecutionResult.duration_ms` を使う。関数専用の標準エラーは、本文や資格情報を出力しないと運用者が確認した関数について `with_app_diagnostics` で有効にする。各行は `fields.stream: "app"` の `msg` に入り、JSON を含む行も文字列として扱う。Summon のライフサイクルログに本文、ヘッダー、資格情報、秘密ファイル名、クライアント IP は渡さない。診断ログの使用量は各行 4 KiB、呼び出し全体 64 KiB と宣言値の小さい方で制限し、余剰バイトを `summon_app_log_dropped_bytes_total` で集計する。
+
+ホストの定期処理は `take_export(&mut entrance.observation, unix_ms)` で NDJSON の所有済みバッチを取り出し、要求処理とは別のタスクで `send_export` に渡す。数値アドレスと Argus の生 TCP 収集ポートを指定する。送信タスクは Entrance を借りず、ホストは並行する送信を 1 件に制限する。結果の未確認ログ数を `account_export_loss` で戻すと、次回の累積 `summon_telemetry_dropped_total` に反映する。キューは 256 KiB または 256 レコードで満杯になり、その後の欠落も同じカウンターで集計する。レコードの再送は行わず、メトリクスの累積値は次のスナップショットにも含まれる。メトリクスには固定の入口・結果・拒否理由だけを使う。
+
+`scripts/check.sh` は固定版 Argus の収集サーバーをループバックで起動し、評価器・ネイティブ双方からの取り込みを確認する。

@@ -4,6 +4,7 @@ set -euo pipefail
 sigil_sha=4e1eed938f62aa4bbdca61c4c50faa9d0dc5a9dd
 container_sha=6d42183935ffce211e2841da4c175ff58abee8d0
 herald_sha=c02dd0db5c52d3f5fe455d975c9c11d824b4de42
+argus_sha=113aeed4932d841d752d752e77dc767ed6b4c886
 herald_db_sha=9483e36f08c35bfc62b3beeb008a531887506037
 rust_version=1.100.0
 repo_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
@@ -85,7 +86,17 @@ if [[ -d "$root/db" ]]; then
   mv "$root/db" "$scratch/container-db"
 fi
 cp -r "$herald_db_root/db" "$root/"
+argus_root="$scratch/argus"
+fetch_pinned https://github.com/goodnasubi/sigil-argus-observe.git "$argus_sha" "$argus_root"
+cp "$argus_root"/argus_{observe,collect,receive,query,health}.sigil "$root/"
 run_entry stage3_entrance_test "Stage 3 entrances and real herald TCP queue"
+
+observe_entry="$root/stage4_observe_test.sigil"
+"$sigil" check --root "$root" "$observe_entry"
+SUMMON_ARGUS_TEST_DB="$scratch/argus-eval-db" "$sigil" run --root "$root" "$observe_entry" main > "$scratch/argus-eval.ndjson"
+"$sigil" build --root "$root" "$observe_entry" main -o "$scratch/stage4_observe_test"
+SUMMON_ARGUS_TEST_DB="$scratch/argus-native-db" "$scratch/stage4_observe_test" > "$scratch/argus-native.ndjson"
+python3 "$repo_root/scripts/check_observe.py" "$scratch/argus-eval.ndjson" "$scratch/argus-native.ndjson"
 
 # 実ランタイム (runc / crun) の E2E 統合試験
 if [[ -x "$repo_root/scripts/test_runtime_e2e.sh" ]]; then
