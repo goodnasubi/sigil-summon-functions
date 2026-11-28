@@ -1,0 +1,4 @@
+# Sigil manifest for sigil-summon-functions
+[package]
+name = "sigil-summon-functions"
+version = "0.1.0"

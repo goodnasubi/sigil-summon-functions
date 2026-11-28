@@ -1,0 +1,2358 @@
+module summon_core
+  targets server
+  trust none
+
+// =============================================================================
+// エラーコード定数
+// =============================================================================
+
+pub fn err_ok() -> Int
+  intent "正常終了"
+  requires none
+  ensures none
+  effects none
+{
+  return 0;
+}
+
+pub fn err_json_syntax() -> Int
+  intent "JSON 構文エラー"
+  requires none
+  ensures none
+  effects none
+{
+  return 400;
+}
+
+pub fn err_unknown_field() -> Int
+  intent "未知項目拒否エラー"
+  requires none
+  ensures none
+  effects none
+{
+  return 401;
+}
+
+pub fn err_type_mismatch() -> Int
+  intent "型不一致エラー"
+  requires none
+  ensures none
+  effects none
+{
+  return 402;
+}
+
+pub fn err_invalid_value() -> Int
+  intent "不正値エラー"
+  requires none
+  ensures none
+  effects none
+{
+  return 403;
+}
+
+pub fn err_duplicate_name() -> Int
+  intent "重複エラー"
+  requires none
+  ensures none
+  effects none
+{
+  return 404;
+}
+
+pub fn err_limit_exceeded() -> Int
+  intent "上限超過エラー"
+  requires none
+  ensures none
+  effects none
+{
+  return 405;
+}
+
+pub fn err_forbidden_privilege() -> Int
+  intent "特権拒否エラー"
+  requires none
+  ensures none
+  effects none
+{
+  return 406;
+}
+
+pub fn err_not_found() -> Int
+  intent "未検出エラー"
+  requires none
+  ensures none
+  effects none
+{
+  return 407;
+}
+
+pub fn err_invalid_digest() -> Int
+  intent "不正 digest エラー"
+  requires none
+  ensures none
+  effects none
+{
+  return 408;
+}
+
+pub fn err_already_written() -> Int
+  intent "結果封筒への二重書き込みエラー"
+  requires none
+  ensures none
+  effects none
+{
+  return 409;
+}
+
+pub fn err_payload_too_large() -> Int
+  intent "本文超過エラー (HTTP 413)"
+  requires none
+  ensures none
+  effects none
+{
+  return 413;
+}
+
+pub fn err_concurrency_function() -> Int
+  intent "関数並行数超過エラー (HTTP 429)"
+  requires none
+  ensures none
+  effects none
+{
+  return 429;
+}
+
+pub fn err_concurrency_node() -> Int
+  intent "ノード並行数超過エラー (HTTP 503)"
+  requires none
+  ensures none
+  effects none
+{
+  return 503;
+}
+
+// =============================================================================
+// 制限値・上限定数 (ADR 0069 決定 1, 2, 3)
+// =============================================================================
+
+pub fn max_registered_functions() -> Int
+  intent "登録可能な最大関数数 (初版 128)"
+  requires none
+  ensures none
+  effects none
+{
+  return 128;
+}
+
+pub fn max_name_len() -> Int
+  intent "関数名の最大長"
+  requires none
+  ensures none
+  effects none
+{
+  return 64;
+}
+
+pub fn max_version_len() -> Int
+  intent "版文字列の最大長"
+  requires none
+  ensures none
+  effects none
+{
+  return 64;
+}
+
+pub fn max_timeout_seconds_sync() -> Int
+  intent "同期 HTTP 実行時間の最大値 (30秒)"
+  requires none
+  ensures none
+  effects none
+{
+  return 30;
+}
+
+pub fn max_timeout_seconds_async() -> Int
+  intent "非同期実行時間の最大値 (300秒)"
+  requires none
+  ensures none
+  effects none
+{
+  return 300;
+}
+
+pub fn default_timeout_seconds() -> Int
+  intent "実行時間の既定値 (10秒)"
+  requires none
+  ensures none
+  effects none
+{
+  return 10;
+}
+
+pub fn max_memory_bytes() -> Int
+  intent "メモリ最大値 (512 MiB)"
+  requires none
+  ensures none
+  effects none
+{
+  return 536870912;
+}
+
+pub fn default_memory_bytes() -> Int
+  intent "メモリ既定値 (128 MiB)"
+  requires none
+  ensures none
+  effects none
+{
+  return 134217728;
+}
+
+pub fn max_pids() -> Int
+  intent "pids 最大値 (256)"
+  requires none
+  ensures none
+  effects none
+{
+  return 256;
+}
+
+pub fn default_pids() -> Int
+  intent "pids 既定値 (64)"
+  requires none
+  ensures none
+  effects none
+{
+  return 64;
+}
+
+pub fn max_tmp_bytes() -> Int
+  intent "一時領域最大値 (256 MiB)"
+  requires none
+  ensures none
+  effects none
+{
+  return 268435456;
+}
+
+pub fn default_tmp_bytes() -> Int
+  intent "一時領域既定値 (64 MiB)"
+  requires none
+  ensures none
+  effects none
+{
+  return 67108864;
+}
+
+pub fn max_payload_sync_bytes() -> Int
+  intent "同期入力本文の最大長 (1 MiB)"
+  requires none
+  ensures none
+  effects none
+{
+  return 1048576;
+}
+
+pub fn max_payload_async_bytes() -> Int
+  intent "非同期入力本文の最大長 (512 KiB)"
+  requires none
+  ensures none
+  effects none
+{
+  return 524288;
+}
+
+pub fn max_payload_result_bytes() -> Int
+  intent "結果本文の最大長 (1 MiB)"
+  requires none
+  ensures none
+  effects none
+{
+  return 1048576;
+}
+
+pub fn max_log_bytes() -> Int
+  intent "1呼び出しあたりのログ最大長 (256 KiB)"
+  requires none
+  ensures none
+  effects none
+{
+  return 262144;
+}
+
+pub fn default_log_bytes() -> Int
+  intent "1呼び出しあたりのログ既定長 (64 KiB)"
+  requires none
+  ensures none
+  effects none
+{
+  return 65536;
+}
+
+pub fn default_node_concurrency_limit() -> Int
+  intent "ノード全体並行数の既定上限 (16)"
+  requires none
+  ensures none
+  effects none
+{
+  return 16;
+}
+
+pub fn default_function_concurrency_limit() -> Int
+  intent "関数ごと並行数の既定上限 (4)"
+  requires none
+  ensures none
+  effects none
+{
+  return 4;
+}
+
+// =============================================================================
+// JSON パース補助関数
+// =============================================================================
+
+fn json_get_field_index(fields: &List<JsonField>, key: &String) -> Option<Int>
+  intent "オブジェクトのフィールド一覧からキーに一致する子のインデックスを返す"
+  requires none
+  ensures none
+  effects none
+{
+  let mut i = 0;
+  while i < fields.len() {
+    match fields.get(i) {
+      Some(f) => {
+        let name = f.name();
+        if name == key {
+          return Some(f.index());
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  return None;
+}
+
+fn json_check_unknown_fields(fields: &List<JsonField>, allowed: &List<String>) -> Bool
+  intent "許可されたキー以外の未知項目が含まれていないか検証する"
+  requires none
+  ensures none
+  effects none
+{
+  let mut i = 0;
+  while i < fields.len() {
+    match fields.get(i) {
+      Some(f) => {
+        let name = f.name();
+        let mut allowed_found = false;
+        let mut j = 0;
+        while j < allowed.len() {
+          match allowed.get(j) {
+            Some(a) => {
+              if name == a {
+                allowed_found = true;
+              }
+            }
+            None => {}
+          }
+          j = j + 1;
+        }
+        if !allowed_found {
+          return false;
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  return true;
+}
+
+fn json_as_str(nodes: &List<JsonNode>, idx: Int) -> Result<String, Int>
+  intent "指定インデックスのノードを文字列として取得する"
+  requires none
+  ensures none
+  effects none
+{
+  return match nodes.get(idx) {
+    Some(n) => match n {
+      JsonNode.Str(s) => Ok(s.clone()),
+      _ => Err(err_type_mismatch()),
+    },
+    None => Err(err_json_syntax()),
+  };
+}
+
+fn json_as_int(nodes: &List<JsonNode>, idx: Int) -> Result<Int, Int>
+  intent "指定インデックスのノードを整数として取得する"
+  requires none
+  ensures none
+  effects none
+{
+  return match nodes.get(idx) {
+    Some(n) => match n {
+      JsonNode.Int(val) => Ok(val),
+      _ => Err(err_type_mismatch()),
+    },
+    None => Err(err_json_syntax()),
+  };
+}
+
+fn json_as_bool(nodes: &List<JsonNode>, idx: Int) -> Result<Bool, Int>
+  intent "指定インデックスのノードを真偽値として取得する"
+  requires none
+  ensures none
+  effects none
+{
+  return match nodes.get(idx) {
+    Some(n) => match n {
+      JsonNode.Bool(val) => Ok(val),
+      _ => Err(err_type_mismatch()),
+    },
+    None => Err(err_json_syntax()),
+  };
+}
+
+fn json_as_object(nodes: &List<JsonNode>, idx: Int) -> Result<List<JsonField>, Int>
+  intent "指定インデックスのノードをオブジェクトのフィールド一覧として取得する"
+  requires none
+  ensures none
+  effects none
+{
+  return match nodes.get(idx) {
+    Some(n) => match n {
+      JsonNode.Object(fields) => Ok(fields.clone()),
+      _ => Err(err_type_mismatch()),
+    },
+    None => Err(err_json_syntax()),
+  };
+}
+
+fn json_as_array(nodes: &List<JsonNode>, idx: Int) -> Result<List<Int>, Int>
+  intent "指定インデックスのノードを配列のインデックス一覧として取得する"
+  requires none
+  ensures none
+  effects none
+{
+  return match nodes.get(idx) {
+    Some(n) => match n {
+      JsonNode.Array(items) => Ok(items.clone()),
+      _ => Err(err_type_mismatch()),
+    },
+    None => Err(err_json_syntax()),
+  };
+}
+
+fn require_field(fields: &List<JsonField>, key: &String) -> Result<Int, Int>
+  intent "必須フィールドのインデックスを取得する"
+  requires none
+  ensures none
+  effects none
+{
+  return match json_get_field_index(&fields, &key) {
+    Some(idx) => Ok(idx),
+    None => Err(err_invalid_value()),
+  };
+}
+
+fn get_array_item(list: &List<Int>, idx: Int) -> Result<Int, Int>
+  intent "配列の要素インデックスを取得する"
+  requires none
+  ensures none
+  effects none
+{
+  return match list.get(idx) {
+    Some(item) => Ok(item),
+    None => Err(err_json_syntax()),
+  };
+}
+
+// =============================================================================
+// 文字列・検証補助関数
+// =============================================================================
+
+pub fn validate_function_name(name: &String) -> Bool
+  intent "関数名が英小文字・数字・ハイフンで構成され、妥当か検証する"
+  requires none
+  ensures none
+  effects none
+{
+  let len = name.byte_len();
+  if len == 0 || len > max_name_len() {
+    return false;
+  }
+  let bytes = name.as_bytes();
+  let mut i = 0;
+  while i < len {
+    let b = bytes.get(i).unwrap_or(0);
+    let is_alpha = b >= 97 && b <= 122;
+    let is_digit = b >= 48 && b <= 57;
+    let is_hyphen = b == 45;
+    if !is_alpha && !is_digit && !is_hyphen {
+      return false;
+    }
+    if (i == 0 || i == len - 1) && is_hyphen {
+      return false;
+    }
+    i = i + 1;
+  }
+  return true;
+}
+
+pub fn validate_image_digest(digest: &String) -> Bool
+  intent "イメージ参照が sha256: 形式の 64 文字 16 進数小文字 digest であるか検証する (タグのみは拒否)"
+  requires none
+  ensures none
+  effects none
+{
+  if digest.byte_len() != 71 {
+    return false;
+  }
+  let bytes = digest.as_bytes();
+  let prefix = "sha256:";
+  let prefix_bytes = prefix.as_bytes();
+  let mut p = 0;
+  while p < 7 {
+    if bytes.get(p).unwrap_or(0) != prefix_bytes.get(p).unwrap_or(0) {
+      return false;
+    }
+    p = p + 1;
+  }
+  let mut i = 7;
+  while i < 71 {
+    let b = bytes.get(i).unwrap_or(0);
+    let is_digit = b >= 48 && b <= 57;
+    let is_hex_lower = b >= 97 && b <= 102;
+    if !is_digit && !is_hex_lower {
+      return false;
+    }
+    i = i + 1;
+  }
+  return true;
+}
+
+// =============================================================================
+// 登録宣言のデータ構造 (ADR 0069 決定 2)
+// =============================================================================
+
+pub struct HttpEntrypoint {
+  enabled: Bool,
+  auth: String,  // "required", "none", "audience"
+  audience: String,
+}
+
+pub struct QueueEntrypoint {
+  enabled: Bool,
+  queue_name: String,
+}
+
+pub struct ScheduleEntrypoint {
+  enabled: Bool,
+  cron: String,
+}
+
+pub struct Entrypoints {
+  http: HttpEntrypoint,
+  queue: QueueEntrypoint,
+  schedule: ScheduleEntrypoint,
+}
+
+pub struct FunctionResources {
+  timeout_seconds: Int,
+  memory_bytes: Int,
+  pids_limit: Int,
+  tmp_bytes: Int,
+  payload_in_bytes: Int,
+  payload_out_bytes: Int,
+  log_bytes: Int,
+}
+
+pub struct FunctionDeclaration {
+  name: String,
+  version: String,
+  image_digest: String,
+  entrypoints: Entrypoints,
+  resources: FunctionResources,
+  network: List<String>,
+  secrets: List<String>,
+}
+
+// =============================================================================
+// 登録宣言のパースと検証
+// =============================================================================
+
+pub fn parse_function_declaration(data: &Bytes) -> Result<FunctionDeclaration, Int>
+  intent "登録宣言 JSON をパースし、未知項目・digest・資源上限・特権を検証する"
+  requires none
+  ensures none
+  effects none
+{
+  let parsed_res = json.parse(&data);
+  if parsed_res.is_err() {
+    return Err(err_json_syntax());
+  }
+  let parsed = parsed_res.unwrap_or(JsonValue.new(List.new(), 0));
+  let nodes = parsed.nodes();
+  let root_fields = json_as_object(&nodes, parsed.root())?;
+
+  let mut allowed_top = List.new();
+  allowed_top.push("name");
+  allowed_top.push("version");
+  allowed_top.push("image_digest");
+  allowed_top.push("entrypoints");
+  allowed_top.push("resources");
+  allowed_top.push("network");
+  allowed_top.push("privileged");
+  allowed_top.push("host_namespaces");
+  allowed_top.push("retry_policy");
+  allowed_top.push("secrets");
+
+  if !json_check_unknown_fields(&root_fields, &allowed_top) {
+    return Err(err_unknown_field());
+  }
+
+  // 特権 (privileged) の拒否 (ADR 0069 決定 3)
+  match json_get_field_index(&root_fields, &"privileged") {
+    Some(idx) => {
+      let priv_val = json_as_bool(&nodes, idx)?;
+      if priv_val {
+        return Err(err_forbidden_privilege());
+      }
+    }
+    None => {}
+  }
+
+  // host の namespace 共有の拒否
+  match json_get_field_index(&root_fields, &"host_namespaces") {
+    Some(idx) => {
+      match nodes.get(idx) {
+        Some(n) => {
+          match n {
+            JsonNode.Bool(b) => {
+              if b {
+                return Err(err_forbidden_privilege());
+              }
+            }
+            JsonNode.Array(items) => {
+              if items.len() > 0 {
+                return Err(err_forbidden_privilege());
+              }
+            }
+            _ => {
+              return Err(err_forbidden_privilege());
+            }
+          }
+        }
+        None => {
+          return Err(err_forbidden_privilege());
+        }
+      }
+    }
+    None => {}
+  }
+
+  // 関数名
+  let name_idx = require_field(&root_fields, &"name")?;
+  let name = json_as_str(&nodes, name_idx)?;
+  if !validate_function_name(&name) {
+    return Err(err_invalid_value());
+  }
+
+  // 版 (version)
+  let ver_idx = require_field(&root_fields, &"version")?;
+  let version = json_as_str(&nodes, ver_idx)?;
+  if version.byte_len() == 0 || version.byte_len() > max_version_len() {
+    return Err(err_invalid_value());
+  }
+
+  // イメージ digest (sha256 digest で固定、タグのみは拒否)
+  let img_idx = require_field(&root_fields, &"image_digest")?;
+  let image_digest = json_as_str(&nodes, img_idx)?;
+  if !validate_image_digest(&image_digest) {
+    return Err(err_invalid_digest());
+  }
+
+  // 入口 (entrypoints)
+  let mut allowed_ep = List.new();
+  allowed_ep.push("http");
+  allowed_ep.push("queue");
+  allowed_ep.push("schedule");
+
+  let mut http_ep = HttpEntrypoint { enabled: false, auth: "required", audience: "" };
+  let mut queue_ep = QueueEntrypoint { enabled: false, queue_name: "" };
+  let mut schedule_ep = ScheduleEntrypoint { enabled: false, cron: "" };
+
+  match json_get_field_index(&root_fields, &"entrypoints") {
+    Some(ep_idx) => {
+      let ep_fields = json_as_object(&nodes, ep_idx)?;
+      if !json_check_unknown_fields(&ep_fields, &allowed_ep) {
+        return Err(err_unknown_field());
+      }
+
+      // HTTP 入口
+      match json_get_field_index(&ep_fields, &"http") {
+        Some(h_idx) => {
+          let h_fields = json_as_object(&nodes, h_idx)?;
+          let mut allowed_h = List.new();
+          allowed_h.push("enabled");
+          allowed_h.push("auth");
+          allowed_h.push("audience");
+          if !json_check_unknown_fields(&h_fields, &allowed_h) {
+            return Err(err_unknown_field());
+          }
+          let mut enabled = false;
+          match json_get_field_index(&h_fields, &"enabled") {
+            Some(e_idx) => {
+              enabled = json_as_bool(&nodes, e_idx)?;
+            }
+            None => {}
+          }
+          let mut auth = "required";
+          match json_get_field_index(&h_fields, &"auth") {
+            Some(a_idx) => {
+              auth = json_as_str(&nodes, a_idx)?;
+            }
+            None => {}
+          }
+          if auth != "required" && auth != "none" && auth != "audience" {
+            return Err(err_invalid_value());
+          }
+          let mut audience = "";
+          match json_get_field_index(&h_fields, &"audience") {
+            Some(aud_idx) => {
+              audience = json_as_str(&nodes, aud_idx)?;
+            }
+            None => {}
+          }
+          http_ep = HttpEntrypoint { enabled: enabled, auth: auth, audience: audience };
+        }
+        None => {}
+      }
+
+      // キュー入口
+      match json_get_field_index(&ep_fields, &"queue") {
+        Some(q_idx) => {
+          let q_fields = json_as_object(&nodes, q_idx)?;
+          let mut allowed_q = List.new();
+          allowed_q.push("enabled");
+          allowed_q.push("queue_name");
+          if !json_check_unknown_fields(&q_fields, &allowed_q) {
+            return Err(err_unknown_field());
+          }
+          let mut enabled = false;
+          match json_get_field_index(&q_fields, &"enabled") {
+            Some(e_idx) => {
+              enabled = json_as_bool(&nodes, e_idx)?;
+            }
+            None => {}
+          }
+          let mut queue_name = "";
+          match json_get_field_index(&q_fields, &"queue_name") {
+            Some(qn_idx) => {
+              queue_name = json_as_str(&nodes, qn_idx)?;
+            }
+            None => {}
+          }
+          queue_ep = QueueEntrypoint { enabled: enabled, queue_name: queue_name };
+        }
+        None => {}
+      }
+
+      // 定時入口
+      match json_get_field_index(&ep_fields, &"schedule") {
+        Some(s_idx) => {
+          let s_fields = json_as_object(&nodes, s_idx)?;
+          let mut allowed_s = List.new();
+          allowed_s.push("enabled");
+          allowed_s.push("cron");
+          if !json_check_unknown_fields(&s_fields, &allowed_s) {
+            return Err(err_unknown_field());
+          }
+          let mut enabled = false;
+          match json_get_field_index(&s_fields, &"enabled") {
+            Some(e_idx) => {
+              enabled = json_as_bool(&nodes, e_idx)?;
+            }
+            None => {}
+          }
+          let mut cron = "";
+          match json_get_field_index(&s_fields, &"cron") {
+            Some(c_idx) => {
+              cron = json_as_str(&nodes, c_idx)?;
+            }
+            None => {}
+          }
+          if enabled {
+            if cron.byte_len() == 0 || !validate_cron_syntax(&cron) {
+              return Err(err_invalid_value());
+            }
+          }
+          schedule_ep = ScheduleEntrypoint { enabled: enabled, cron: cron };
+        }
+        None => {}
+      }
+    }
+    None => {}
+  }
+
+  // 資源 (resources)
+  let mut allowed_res = List.new();
+  allowed_res.push("timeout_seconds");
+  allowed_res.push("memory_bytes");
+  allowed_res.push("pids_limit");
+  allowed_res.push("tmp_bytes");
+  allowed_res.push("payload_in_bytes");
+  allowed_res.push("payload_out_bytes");
+  allowed_res.push("log_bytes");
+
+  let mut timeout_sec = default_timeout_seconds();
+  let mut memory = default_memory_bytes();
+  let mut pids = default_pids();
+  let mut tmp = default_tmp_bytes();
+  let mut payload_in = max_payload_sync_bytes();
+  let mut payload_out = max_payload_result_bytes();
+  let mut log = default_log_bytes();
+
+  match json_get_field_index(&root_fields, &"resources") {
+    Some(res_idx) => {
+      let res_fields = json_as_object(&nodes, res_idx)?;
+      if !json_check_unknown_fields(&res_fields, &allowed_res) {
+        return Err(err_unknown_field());
+      }
+      match json_get_field_index(&res_fields, &"timeout_seconds") {
+        Some(idx) => {
+          timeout_sec = json_as_int(&nodes, idx)?;
+          let max_timeout = match http_ep.enabled {
+            true => max_timeout_seconds_sync(),
+            false => max_timeout_seconds_async(),
+          };
+          if timeout_sec < 1 || timeout_sec > max_timeout {
+            return Err(err_limit_exceeded());
+          }
+        }
+        None => {}
+      }
+      match json_get_field_index(&res_fields, &"memory_bytes") {
+        Some(idx) => {
+          memory = json_as_int(&nodes, idx)?;
+          if memory < 1 || memory > max_memory_bytes() {
+            return Err(err_limit_exceeded());
+          }
+        }
+        None => {}
+      }
+      match json_get_field_index(&res_fields, &"pids_limit") {
+        Some(idx) => {
+          pids = json_as_int(&nodes, idx)?;
+          if pids < 1 || pids > max_pids() {
+            return Err(err_limit_exceeded());
+          }
+        }
+        None => {}
+      }
+      match json_get_field_index(&res_fields, &"tmp_bytes") {
+        Some(idx) => {
+          tmp = json_as_int(&nodes, idx)?;
+          if tmp < 0 || tmp > max_tmp_bytes() {
+            return Err(err_limit_exceeded());
+          }
+        }
+        None => {}
+      }
+      match json_get_field_index(&res_fields, &"payload_in_bytes") {
+        Some(idx) => {
+          payload_in = json_as_int(&nodes, idx)?;
+          if payload_in < 0 || payload_in > max_payload_sync_bytes() {
+            return Err(err_limit_exceeded());
+          }
+        }
+        None => {}
+      }
+      match json_get_field_index(&res_fields, &"payload_out_bytes") {
+        Some(idx) => {
+          payload_out = json_as_int(&nodes, idx)?;
+          if payload_out < 0 || payload_out > max_payload_result_bytes() {
+            return Err(err_limit_exceeded());
+          }
+        }
+        None => {}
+      }
+      match json_get_field_index(&res_fields, &"log_bytes") {
+        Some(idx) => {
+          log = json_as_int(&nodes, idx)?;
+          if log < 0 || log > max_log_bytes() {
+            return Err(err_limit_exceeded());
+          }
+        }
+        None => {}
+      }
+    }
+    None => {}
+  }
+
+  // ネットワーク許可先 (network: List<String>)
+  let mut network = List.new();
+  match json_get_field_index(&root_fields, &"network") {
+    Some(net_idx) => {
+      let net_items = json_as_array(&nodes, net_idx)?;
+      let mut n_idx = 0;
+      while n_idx < net_items.len() {
+        let it_idx = get_array_item(&net_items, n_idx)?;
+        let net_str = json_as_str(&nodes, it_idx)?;
+        network.push(net_str);
+        n_idx = n_idx + 1;
+      }
+    }
+    None => {}
+  }
+
+  // 秘密 (secrets: ファイルの参照名のみ)
+  let mut secrets = List.new();
+  match json_get_field_index(&root_fields, &"secrets") {
+    Some(sec_idx) => {
+      let sec_items = json_as_array(&nodes, sec_idx)?;
+      let mut s_idx = 0;
+      while s_idx < sec_items.len() {
+        let it_idx = get_array_item(&sec_items, s_idx)?;
+        match nodes.get(it_idx) {
+          Some(n) => {
+            match n {
+              JsonNode.Str(ref_name) => {
+                secrets.push(ref_name.clone());
+              }
+              _ => {
+                return Err(err_invalid_value());
+              }
+            }
+          }
+          None => {
+            return Err(err_json_syntax());
+          }
+        }
+        s_idx = s_idx + 1;
+      }
+    }
+    None => {}
+  }
+
+  return Ok(FunctionDeclaration { name: name, version: version, image_digest: image_digest, entrypoints: Entrypoints { http: http_ep, queue: queue_ep, schedule: schedule_ep }, resources: FunctionResources { timeout_seconds: timeout_sec, memory_bytes: memory, pids_limit: pids, tmp_bytes: tmp, payload_in_bytes: payload_in, payload_out_bytes: payload_out, log_bytes: log }, network: network, secrets: secrets });
+}
+
+// =============================================================================
+// 版と有効版の管理 (ADR 0069 決定 1)
+// =============================================================================
+
+pub struct FunctionVersion {
+  version: String,
+  declaration: FunctionDeclaration,
+}
+
+pub struct FunctionEntry {
+  name: String,
+  active_version: String,
+  versions: List<FunctionVersion>,
+}
+
+pub struct FunctionRegistry {
+  functions: List<FunctionEntry>,
+  max_count: Int,
+}
+
+pub fn registry_new() -> FunctionRegistry
+  intent "空の関数レジストリを作成する (初版上限 128)"
+  requires none
+  ensures none
+  effects none
+{
+  return FunctionRegistry { functions: List.new(), max_count: max_registered_functions() };
+}
+
+pub fn registry_register(reg: &mut FunctionRegistry, decl: &FunctionDeclaration) -> Result<Bool, Int>
+  intent "関数宣言を登録する。既存関数の場合は新版を追加し、初登録の場合は active_version に設定する"
+  requires none
+  ensures none
+  effects none
+{
+  let mut i = 0;
+  while i < reg.functions.len() {
+    match reg.functions.get(i) {
+      Some(entry) => {
+        if entry.name == decl.name {
+          let mut v_idx = 0;
+          while v_idx < entry.versions.len() {
+            match entry.versions.get(v_idx) {
+              Some(fv) => {
+                if fv.version == decl.version {
+                  return Err(err_duplicate_name());
+                }
+              }
+              None => {}
+            }
+            v_idx = v_idx + 1;
+          }
+          let mut updated_versions = entry.versions.clone();
+          updated_versions.push(FunctionVersion { version: decl.version.clone(), declaration: decl.clone() });
+          let updated_entry = FunctionEntry { name: entry.name.clone(), active_version: entry.active_version.clone(), versions: updated_versions };
+          let mut new_funcs = List.new();
+          let mut j = 0;
+          while j < reg.functions.len() {
+            if j == i {
+              new_funcs.push(updated_entry.clone());
+            } else {
+              match reg.functions.get(j) {
+                Some(e) => {
+                  new_funcs.push(e.clone());
+                }
+                None => {}
+              }
+            }
+            j = j + 1;
+          }
+          reg.functions = new_funcs;
+          return Ok(true);
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+
+  if reg.functions.len() >= reg.max_count {
+    return Err(err_limit_exceeded());
+  }
+
+  let mut initial_versions = List.new();
+  initial_versions.push(FunctionVersion { version: decl.version.clone(), declaration: decl.clone() });
+  reg.functions.push(FunctionEntry { name: decl.name.clone(), active_version: decl.version.clone(), versions: initial_versions });
+  return Ok(true);
+}
+
+pub fn registry_set_active_version(reg: &mut FunctionRegistry, name: &String, version: &String) -> Result<Bool, Int>
+  intent "関数の有効な版を切り替える (版は不変、参照のみ切り替える)"
+  requires none
+  ensures none
+  effects none
+{
+  let mut i = 0;
+  while i < reg.functions.len() {
+    match reg.functions.get(i) {
+      Some(entry) => {
+        if entry.name == name {
+          let mut found = false;
+          let mut v_idx = 0;
+          while v_idx < entry.versions.len() {
+            match entry.versions.get(v_idx) {
+              Some(fv) => {
+                if fv.version == version {
+                  found = true;
+                }
+              }
+              None => {}
+            }
+            v_idx = v_idx + 1;
+          }
+          if !found {
+            return Err(err_not_found());
+          }
+
+          let updated_entry = FunctionEntry { name: entry.name.clone(), active_version: version.clone(), versions: entry.versions.clone() };
+          let mut new_funcs = List.new();
+          let mut j = 0;
+          while j < reg.functions.len() {
+            if j == i {
+              new_funcs.push(updated_entry.clone());
+            } else {
+              match reg.functions.get(j) {
+                Some(e) => {
+                  new_funcs.push(e.clone());
+                }
+                None => {}
+              }
+            }
+            j = j + 1;
+          }
+          reg.functions = new_funcs;
+          return Ok(true);
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  return Err(err_not_found());
+}
+
+pub fn registry_get_active(reg: &FunctionRegistry, name: &String) -> Result<FunctionDeclaration, Int>
+  intent "指定関数の現在の有効版の宣言を取得する"
+  requires none
+  ensures none
+  effects none
+{
+  let mut i = 0;
+  while i < reg.functions.len() {
+    match reg.functions.get(i) {
+      Some(entry) => {
+        if entry.name == name {
+          let mut v_idx = 0;
+          while v_idx < entry.versions.len() {
+            match entry.versions.get(v_idx) {
+              Some(fv) => {
+                if fv.version == entry.active_version {
+                  return Ok(fv.declaration.clone());
+                }
+              }
+              None => {}
+            }
+            v_idx = v_idx + 1;
+          }
+          return Err(err_not_found());
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  return Err(err_not_found());
+}
+
+// =============================================================================
+// 呼び出し封筒 (InvocationEnvelope) と結果封筒 (ResultEnvelope)
+// =============================================================================
+
+pub struct InvocationEnvelope {
+  invocation_id: String,
+  entry_type: String,  // "http", "queue", "schedule"
+  media_type: String,
+  payload: String,
+  is_async: Bool,
+}
+
+pub fn parse_invocation_envelope(data: &Bytes, is_async: Bool) -> Result<InvocationEnvelope, Int>
+  intent "呼び出し封筒 JSON をパースし、未知項目と上限 (同期 1 MiB / 非同期 512 KiB) を検証する"
+  requires none
+  ensures none
+  effects none
+{
+  let parsed_res = json.parse(&data);
+  if parsed_res.is_err() {
+    return Err(err_json_syntax());
+  }
+  let parsed = parsed_res.unwrap_or(JsonValue.new(List.new(), 0));
+  let nodes = parsed.nodes();
+  let root_fields = json_as_object(&nodes, parsed.root())?;
+
+  let mut allowed = List.new();
+  allowed.push("invocation_id");
+  allowed.push("entry_type");
+  allowed.push("media_type");
+  allowed.push("payload");
+
+  if !json_check_unknown_fields(&root_fields, &allowed) {
+    return Err(err_unknown_field());
+  }
+
+  let id_idx = require_field(&root_fields, &"invocation_id")?;
+  let invocation_id = json_as_str(&nodes, id_idx)?;
+  if invocation_id.byte_len() == 0 || invocation_id.byte_len() > 128 {
+    return Err(err_invalid_value());
+  }
+
+  let et_idx = require_field(&root_fields, &"entry_type")?;
+  let entry_type = json_as_str(&nodes, et_idx)?;
+  if entry_type != "http" && entry_type != "queue" && entry_type != "schedule" {
+    return Err(err_invalid_value());
+  }
+
+  let mt_idx = require_field(&root_fields, &"media_type")?;
+  let media_type = json_as_str(&nodes, mt_idx)?;
+
+  let p_idx = require_field(&root_fields, &"payload")?;
+  let payload = json_as_str(&nodes, p_idx)?;
+
+  let p_len = payload.byte_len();
+  if is_async {
+    if p_len > max_payload_async_bytes() {
+      return Err(err_payload_too_large());
+    }
+  } else {
+    if p_len > max_payload_sync_bytes() {
+      return Err(err_payload_too_large());
+    }
+  }
+
+  return Ok(InvocationEnvelope { invocation_id: invocation_id, entry_type: entry_type, media_type: media_type, payload: payload, is_async: is_async });
+}
+
+fn json_escape_str(s: &String) -> Bytes
+  intent "文字列を JSON 文字列リテラル用にエスケープしたバイト列に変換する (制御文字を含む)"
+  requires none
+  ensures none
+  effects none
+{
+  let mut res = Bytes.new();
+  let sb = s.as_bytes();
+  let mut i = 0;
+  while i < sb.byte_len() {
+    match sb.get(i) {
+      Some(c) => {
+        if c == 34 {
+          res.push(92);
+          res.push(34);
+        } else if c == 92 {
+          res.push(92);
+          res.push(92);
+        } else if c == 8 {
+          res.push(92);
+          res.push(98);
+        } else if c == 9 {
+          res.push(92);
+          res.push(116);
+        } else if c == 10 {
+          res.push(92);
+          res.push(110);
+        } else if c == 12 {
+          res.push(92);
+          res.push(102);
+        } else if c == 13 {
+          res.push(92);
+          res.push(114);
+        } else if c < 32 {
+          res.push(92);
+          res.push(117);
+          res.push(48);
+          res.push(48);
+          let hi = c / 16;
+          let lo = c % 16;
+          res.push(48 + hi);
+          if lo < 10 {
+            res.push(48 + lo);
+          } else {
+            res.push(87 + lo);
+          }
+        } else {
+          res.push(c);
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  return res;
+}
+
+pub fn encode_invocation_envelope(env: &InvocationEnvelope) -> Bytes
+  intent "呼び出し封筒を JSON バイト列に符号化する"
+  requires none
+  ensures none
+  effects none
+{
+  let mut b = Bytes.new();
+  b.extend(&"{\"invocation_id\":\"".as_bytes());
+  b.extend(&json_escape_str(&env.invocation_id));
+  b.extend(&"\",\"entry_type\":\"".as_bytes());
+  b.extend(&json_escape_str(&env.entry_type));
+  b.extend(&"\",\"media_type\":\"".as_bytes());
+  b.extend(&json_escape_str(&env.media_type));
+  b.extend(&"\",\"payload\":\"".as_bytes());
+  b.extend(&json_escape_str(&env.payload));
+  b.extend(&"\"}".as_bytes());
+  return b;
+}
+
+pub struct HeaderField {
+  name: String,
+  value: String,
+}
+
+pub fn header_field_new(name: String, value: String) -> HeaderField
+  intent "ヘッダーフィールドを作成する"
+  requires none
+  ensures none
+  effects none
+{
+  return HeaderField { name: name, value: value };
+}
+
+pub struct ResultEnvelope {
+  status_code: Int,
+  headers: List<HeaderField>,
+  payload: String,
+  written: Bool,
+}
+
+pub fn result_envelope_new() -> ResultEnvelope
+  intent "空の結果封筒を作成する (未書き込み状態)"
+  requires none
+  ensures none
+  effects none
+{
+  return ResultEnvelope { status_code: 0, headers: List.new(), payload: "", written: false };
+}
+
+pub fn result_envelope_write(env: &mut ResultEnvelope, status: Int, headers: List<HeaderField>, payload: String) -> Result<Bool, Int>
+  intent "結果封筒に状態コード・ヘッダー・本文を一度だけ書く (二重書き込みや上限超過は拒否)"
+  requires none
+  ensures none
+  effects none
+{
+  if env.written {
+    return Err(err_already_written());
+  }
+  if status < 100 || status > 599 {
+    return Err(err_invalid_value());
+  }
+  if payload.byte_len() > max_payload_result_bytes() {
+    return Err(err_payload_too_large());
+  }
+  env.status_code = status;
+  env.headers = headers;
+  env.payload = payload;
+  env.written = true;
+  return Ok(true);
+}
+
+fn int_to_bytes(n: Int) -> Bytes
+  intent "整数を十進数バイト列に変換する"
+  requires none
+  ensures none
+  effects none
+{
+  if n == 0 {
+    let mut b = Bytes.new();
+    b.push(48);
+    return b;
+  }
+  let mut digits = Bytes.new();
+  let mut val = n;
+  if val < 0 {
+    digits.push(45);
+    val = -val;
+  }
+  let mut factor = 1;
+  while val / factor >= 10 {
+    factor = factor * 10;
+  }
+  while factor > 0 {
+    digits.push(48 + val / factor % 10);
+    factor = factor / 10;
+  }
+  return digits;
+}
+
+pub fn encode_result_envelope(env: &ResultEnvelope) -> Result<Bytes, Int>
+  intent "書き込み済みの結果封筒を JSON バイト列に符号化する"
+  requires none
+  ensures none
+  effects none
+{
+  if !env.written {
+    return Err(err_invalid_value());
+  }
+  let mut b = Bytes.new();
+  b.extend(&"{\"status_code\":".as_bytes());
+  b.extend(&int_to_bytes(env.status_code));
+  b.extend(&",\"headers\":[".as_bytes());
+  let mut i = 0;
+  while i < env.headers.len() {
+    if i > 0 {
+      b.extend(&",".as_bytes());
+    }
+    match env.headers.get(i) {
+      Some(h) => {
+        b.extend(&"{\"name\":\"".as_bytes());
+        b.extend(&json_escape_str(&h.name));
+        b.extend(&"\",\"value\":\"".as_bytes());
+        b.extend(&json_escape_str(&h.value));
+        b.extend(&"\"}".as_bytes());
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  b.extend(&"],\"payload\":\"".as_bytes());
+  b.extend(&json_escape_str(&env.payload));
+  b.extend(&"\"}".as_bytes());
+  return Ok(b);
+}
+
+pub fn parse_result_envelope(data: &Bytes) -> Result<ResultEnvelope, Int>
+  intent "結果封筒 JSON をパースし、未知項目と上限を検証する"
+  requires none
+  ensures none
+  effects none
+{
+  let parsed_res = json.parse(&data);
+  if parsed_res.is_err() {
+    return Err(err_json_syntax());
+  }
+  let parsed = parsed_res.unwrap_or(JsonValue.new(List.new(), 0));
+  let nodes = parsed.nodes();
+  let root_fields = json_as_object(&nodes, parsed.root())?;
+
+  let mut allowed = List.new();
+  allowed.push("status_code");
+  allowed.push("headers");
+  allowed.push("payload");
+
+  if !json_check_unknown_fields(&root_fields, &allowed) {
+    return Err(err_unknown_field());
+  }
+
+  let sc_idx = require_field(&root_fields, &"status_code")?;
+  let status_code = json_as_int(&nodes, sc_idx)?;
+  if status_code < 100 || status_code > 599 {
+    return Err(err_invalid_value());
+  }
+
+  let mut headers = List.new();
+  match json_get_field_index(&root_fields, &"headers") {
+    Some(h_idx) => {
+      let h_items = json_as_array(&nodes, h_idx)?;
+      let mut i = 0;
+      let mut allowed_h = List.new();
+      allowed_h.push("name");
+      allowed_h.push("value");
+
+      while i < h_items.len() {
+        let it_idx = get_array_item(&h_items, i)?;
+        let hf_fields = json_as_object(&nodes, it_idx)?;
+        if !json_check_unknown_fields(&hf_fields, &allowed_h) {
+          return Err(err_unknown_field());
+        }
+        let name_idx = require_field(&hf_fields, &"name")?;
+        let name = json_as_str(&nodes, name_idx)?;
+        let val_idx = require_field(&hf_fields, &"value")?;
+        let val = json_as_str(&nodes, val_idx)?;
+        headers.push(HeaderField { name: name, value: val });
+        i = i + 1;
+      }
+    }
+    None => {}
+  }
+
+  let p_idx = require_field(&root_fields, &"payload")?;
+  let payload = json_as_str(&nodes, p_idx)?;
+  if payload.byte_len() > max_payload_result_bytes() {
+    return Err(err_payload_too_large());
+  }
+
+  return Ok(ResultEnvelope { status_code: status_code, headers: headers, payload: payload, written: true });
+}
+
+// =============================================================================
+// cron 式の解釈と次回起動の計算 (ADR 0069 決定 2, 7)
+// =============================================================================
+
+pub struct CronPattern {
+  min_mask: Int,  // 0-59 (bit 0-59)
+  hour_mask: Int,  // 0-23 (bit 0-23)
+  dom_mask: Int,  // 1-31 (bit 1-31)
+  mon_mask: Int,  // 1-12 (bit 1-12)
+  dow_mask: Int,  // 0-6 (bit 0-6, 0=日)
+  dom_star: Bool,
+  dow_star: Bool,
+}
+
+fn cron_field_has_star(bytes: &Bytes, span: &CronSpan) -> Bool
+  intent "cron フィールドがワイルドカード構文 ('*') を含むか判定する (ステップ付きワイルドカード含む)"
+  requires none
+  ensures none
+  effects none
+{
+  let mut i = span.start;
+  while i < span.end {
+    if bytes.get(i).unwrap_or(0) == 42 {  // '*'
+      return true;
+    }
+    i = i + 1;
+  }
+  return false;
+}
+
+fn pow2(n: Int) -> Int
+  intent "2 の n 乗を計算する"
+  requires none
+  ensures none
+  effects none
+{
+  let mut res = 1;
+  let mut i = 0;
+  while i < n {
+    res = res * 2;
+    i = i + 1;
+  }
+  return res;
+}
+
+fn mask_has_bit(mask: Int, bit: Int) -> Bool
+  intent "マスクに指定ビットが立っているか判定する"
+  requires none
+  ensures none
+  effects none
+{
+  if bit < 0 || bit >= 62 {
+    return false;
+  }
+  return mask / pow2(bit) % 2 == 1;
+}
+
+fn mask_set_bit(mask: Int, bit: Int) -> Int
+  intent "マスクの指定ビットを立てる"
+  requires none
+  ensures none
+  effects none
+{
+  if bit < 0 || bit >= 62 {
+    return mask;
+  }
+  if mask_has_bit(mask, bit) {
+    return mask;
+  }
+  return mask + pow2(bit);
+}
+
+struct CronSpan {
+  start: Int,
+  end: Int,
+}
+
+fn extract_cron_fields(bytes: &Bytes) -> List<CronSpan>
+  intent "空白で区切られたトークンの (開始, 終了) 位置一覧を取得する"
+  requires none
+  ensures none
+  effects none
+{
+  let mut spans = List.new();
+  let len = bytes.byte_len();
+  let mut in_token = false;
+  let mut tok_start = 0;
+  let mut i = 0;
+  while i < len {
+    let b = bytes.get(i).unwrap_or(0);
+    let is_ws = b == 32 || b == 9 || b == 10 || b == 13;
+    if !in_token && !is_ws {
+      in_token = true;
+      tok_start = i;
+    } else if in_token && is_ws {
+      spans.push(CronSpan { start: tok_start, end: i });
+      in_token = false;
+    }
+    i = i + 1;
+  }
+  if in_token {
+    spans.push(CronSpan { start: tok_start, end: len });
+  }
+  return spans;
+}
+
+fn parse_sub_int(bytes: &Bytes, start: Int, end: Int) -> Option<Int>
+  intent "バイトスライスの整数をパースする"
+  requires none
+  ensures none
+  effects none
+{
+  if start >= end {
+    return None;
+  }
+  let mut val = 0;
+  let mut i = start;
+  while i < end {
+    let b = bytes.get(i).unwrap_or(0);
+    if b < 48 || b > 57 {
+      return None;
+    }
+    val = val * 10 + (b - 48);
+    i = i + 1;
+  }
+  return Some(val);
+}
+
+fn apply_cron_token(bytes: &Bytes, mask: Int, tok_start: Int, tok_end: Int, min_val: Int, max_val: Int) -> Option<Int>
+  intent "カンマ区切りの中の単一トークン (*, */step, a-b, a-b/step, a) をマスクに反映する"
+  requires none
+  ensures none
+  effects none
+{
+  // 曜日フィールド (0-6) の場合は 7 (日曜) も許容する
+  let mut allowed_max = max_val;
+  if min_val == 0 && max_val == 6 {
+    allowed_max = 7;
+  }
+
+  // スラッシュ '/' の位置を探す
+  let mut slash_pos = -1;
+  let mut i = tok_start;
+  while i < tok_end {
+    if bytes.get(i).unwrap_or(0) == 47 {  // '/'
+      if slash_pos >= 0 {
+        return None;  // 複数のスラッシュは不正
+      }
+      slash_pos = i;
+    }
+    i = i + 1;
+  }
+
+  let mut range_start = tok_start;
+  let mut range_end = tok_end;
+  let mut step = 1;
+
+  if slash_pos >= 0 {
+    range_end = slash_pos;
+    let step_opt = parse_sub_int(&bytes, slash_pos + 1, tok_end);
+    match step_opt {
+      Some(st) => {
+        if st < 1 {
+          return None;
+        }
+        step = st;
+      }
+      None => {
+        return None;
+      }
+    }
+  }
+
+  // 範囲指定 '-' の位置を探す
+  let mut dash_pos = -1;
+  let mut j = range_start;
+  while j < range_end {
+    if bytes.get(j).unwrap_or(0) == 45 {  // '-'
+      if dash_pos >= 0 {
+        return None;
+      }
+      dash_pos = j;
+    }
+    j = j + 1;
+  }
+
+  let mut start_v = min_val;
+  let mut end_v = max_val;
+
+  // アスタリスク '*' の確認
+  if range_end - range_start == 1 && bytes.get(range_start).unwrap_or(0) == 42 {
+    start_v = min_val;
+    end_v = max_val;
+  } else if dash_pos >= 0 {
+    let s_opt = parse_sub_int(&bytes, range_start, dash_pos);
+    let e_opt = parse_sub_int(&bytes, dash_pos + 1, range_end);
+    if s_opt.is_none() || e_opt.is_none() {
+      return None;
+    }
+    let s = s_opt.unwrap_or(0);
+    let e = e_opt.unwrap_or(0);
+    if s < min_val || e > allowed_max || s > e {
+      return None;
+    }
+    start_v = s;
+    end_v = e;
+  } else {
+    let v_opt = parse_sub_int(&bytes, range_start, range_end);
+    match v_opt {
+      Some(v) => {
+        if v < min_val || v > allowed_max {
+          return None;
+        }
+        start_v = v;
+        if slash_pos < 0 {
+          end_v = v;
+        } else {
+          end_v = allowed_max;
+        }
+      }
+      None => {
+        return None;
+      }
+    }
+  }
+
+  let mut cur_mask = mask;
+  let mut val_idx = start_v;
+  while val_idx <= end_v {
+    let mut norm_val = val_idx;
+    if min_val == 0 && max_val == 6 && norm_val == 7 {
+      norm_val = 0;
+    }
+    cur_mask = mask_set_bit(cur_mask, norm_val);
+    val_idx = val_idx + step;
+  }
+  return Some(cur_mask);
+}
+
+fn parse_cron_field_span(bytes: &Bytes, span: &CronSpan, min_val: Int, max_val: Int) -> Option<Int>
+  intent "単一フィールドのマスクを作成する (カンマ区切り対応)"
+  requires none
+  ensures none
+  effects none
+{
+  let mut mask = 0;
+
+  // カンマ区切りの分割
+  let mut tok_start = span.start;
+  let mut i = span.start;
+  while i <= span.end {
+    let is_comma = i < span.end && bytes.get(i).unwrap_or(0) == 44;
+    let is_end = i == span.end;
+    if is_comma || is_end {
+      let new_mask_opt = apply_cron_token(&bytes, mask, tok_start, i, min_val, max_val);
+      match new_mask_opt {
+        Some(nm) => {
+          mask = nm;
+        }
+        None => {
+          return None;
+        }
+      }
+      tok_start = i + 1;
+    }
+    i = i + 1;
+  }
+
+  if mask == 0 {
+    return None;
+  }
+  return Some(mask);
+}
+
+pub fn parse_cron_pattern(cron: &String) -> Option<CronPattern>
+  intent "cron 式を 5 つのフィールドマスクにパースする"
+  requires none
+  ensures none
+  effects none
+{
+  let bytes = cron.as_bytes();
+  let spans = extract_cron_fields(&bytes);
+  if spans.len() != 5 {
+    return None;
+  }
+  let s_min = spans.get(0)?;
+  let s_hour = spans.get(1)?;
+  let s_dom = spans.get(2)?;
+  let s_mon = spans.get(3)?;
+  let s_dow = spans.get(4)?;
+
+  let min_m = parse_cron_field_span(&bytes, &s_min, 0, 59)?;
+  let hour_m = parse_cron_field_span(&bytes, &s_hour, 0, 23)?;
+  let dom_m = parse_cron_field_span(&bytes, &s_dom, 1, 31)?;
+  let mon_m = parse_cron_field_span(&bytes, &s_mon, 1, 12)?;
+  let dow_m = parse_cron_field_span(&bytes, &s_dow, 0, 6)?;
+  let dom_star = cron_field_has_star(&bytes, &s_dom);
+  let dow_star = cron_field_has_star(&bytes, &s_dow);
+
+  return Some(CronPattern { min_mask: min_m, hour_mask: hour_m, dom_mask: dom_m, mon_mask: mon_m, dow_mask: dow_m, dom_star: dom_star, dow_star: dow_star });
+}
+
+pub fn validate_cron_syntax(cron: &String) -> Bool
+  intent "5 フィールドの cron 式 (UTC, 最短 1 分) を構文解析し検証する"
+  requires none
+  ensures none
+  effects none
+{
+  return parse_cron_pattern(&cron).is_some();
+}
+
+// 日時計算 (UTC)
+pub struct DateTimeUtc {
+  year: Int,
+  month: Int,
+  day: Int,
+  hour: Int,
+  minute: Int,
+  second: Int,
+  day_of_week: Int,  // 0=日, 1=月, ..., 6=土
+}
+
+pub fn datetime_new(year: Int, month: Int, day: Int, hour: Int, minute: Int, second: Int, dow: Int) -> DateTimeUtc
+  intent "日時を作成する"
+  requires none
+  ensures none
+  effects none
+{
+  return DateTimeUtc { year: year, month: month, day: day, hour: hour, minute: minute, second: second, day_of_week: dow };
+}
+
+pub fn datetime_year(dt: &DateTimeUtc) -> Int
+  intent "年を取得する"
+  requires none
+  ensures none
+  effects none
+{
+  return dt.year;
+}
+
+pub fn datetime_month(dt: &DateTimeUtc) -> Int
+  intent "月を取得する"
+  requires none
+  ensures none
+  effects none
+{
+  return dt.month;
+}
+
+pub fn datetime_day(dt: &DateTimeUtc) -> Int
+  intent "日を取得する"
+  requires none
+  ensures none
+  effects none
+{
+  return dt.day;
+}
+
+pub fn datetime_hour(dt: &DateTimeUtc) -> Int
+  intent "時を取得する"
+  requires none
+  ensures none
+  effects none
+{
+  return dt.hour;
+}
+
+pub fn datetime_minute(dt: &DateTimeUtc) -> Int
+  intent "分を取得する"
+  requires none
+  ensures none
+  effects none
+{
+  return dt.minute;
+}
+
+pub fn datetime_second(dt: &DateTimeUtc) -> Int
+  intent "秒を取得する"
+  requires none
+  ensures none
+  effects none
+{
+  return dt.second;
+}
+
+pub fn datetime_dow(dt: &DateTimeUtc) -> Int
+  intent "曜日を取得する"
+  requires none
+  ensures none
+  effects none
+{
+  return dt.day_of_week;
+}
+
+pub fn is_leap_year(year: Int) -> Bool
+  intent "うるう年か判定する"
+  requires none
+  ensures none
+  effects none
+{
+  if year % 400 == 0 {
+    return true;
+  }
+  if year % 100 == 0 {
+    return false;
+  }
+  return year % 4 == 0;
+}
+
+pub fn days_in_month(year: Int, month: Int) -> Int
+  intent "指定年月の月の日数を返す"
+  requires none
+  ensures none
+  effects none
+{
+  if month == 1 || month == 3 || month == 5 || month == 7 || month == 8 || month == 10 || month == 12 {
+    return 31;
+  }
+  if month == 4 || month == 6 || month == 9 || month == 11 {
+    return 30;
+  }
+  if month == 2 {
+    if is_leap_year(year) {
+      return 29;
+    } else {
+      return 28;
+    }
+  }
+  return 30;
+}
+
+pub fn epoch_to_datetime(epoch_sec: Int) -> DateTimeUtc
+  intent "Unix エポック秒 (UTC) を日時に変換する"
+  requires none
+  ensures none
+  effects none
+{
+  let mut days = epoch_sec / 86400;
+  let mut rem = epoch_sec % 86400;
+  if rem < 0 {
+    days = days - 1;
+    rem = rem + 86400;
+  }
+  let hour = rem / 3600;
+  let rem_min = rem % 3600;
+  let minute = rem_min / 60;
+  let second = rem_min % 60;
+
+  // 1970-01-01 は木曜日 (dow = 4)
+  let mut dow = (days + 4) % 7;
+  if dow < 0 {
+    dow = dow + 7;
+  }
+
+  let mut y = 1970;
+  if days >= 0 {
+    let mut diy = 365;
+    if is_leap_year(y) {
+      diy = 366;
+    }
+    while days >= diy {
+      days = days - diy;
+      y = y + 1;
+      diy = 365;
+      if is_leap_year(y) {
+        diy = 366;
+      }
+    }
+  } else {
+    while days < 0 {
+      y = y - 1;
+      let mut diy = 365;
+      if is_leap_year(y) {
+        diy = 366;
+      }
+      days = days + diy;
+    }
+  }
+
+  let mut m = 1;
+  while m <= 12 {
+    let dim = days_in_month(y, m);
+    if days < dim {
+      return DateTimeUtc { year: y, month: m, day: days + 1, hour: hour, minute: minute, second: second, day_of_week: dow };
+    }
+    days = days - dim;
+    m = m + 1;
+  }
+
+  return DateTimeUtc { year: y, month: 12, day: 31, hour: hour, minute: minute, second: second, day_of_week: dow };
+}
+
+pub fn datetime_to_epoch(dt: &DateTimeUtc) -> Int
+  intent "日時 (UTC) を Unix エポック秒に変換する"
+  requires none
+  ensures none
+  effects none
+{
+  let mut days = 0;
+  let mut y = 1970;
+  if dt.year >= 1970 {
+    while y < dt.year {
+      if is_leap_year(y) {
+        days = days + 366;
+      } else {
+        days = days + 365;
+      }
+      y = y + 1;
+    }
+  } else {
+    while y > dt.year {
+      y = y - 1;
+      if is_leap_year(y) {
+        days = days - 366;
+      } else {
+        days = days - 365;
+      }
+    }
+  }
+
+  let mut m = 1;
+  while m < dt.month {
+    days = days + days_in_month(dt.year, m);
+    m = m + 1;
+  }
+  days = days + (dt.day - 1);
+
+  return days * 86400 + dt.hour * 3600 + dt.minute * 60 + dt.second;
+}
+
+pub fn calc_next_cron(cron: &String, current_epoch_sec: Int) -> Result<Int, Int>
+  intent "指定時刻以降の次回 cron 起動日時 (エポック秒) を計算する (取りこぼし補填なし)"
+  requires none
+  ensures none
+  effects none
+{
+  let pattern_opt = parse_cron_pattern(&cron);
+  match pattern_opt {
+    Some(pat) => {
+      // 最短 1 分刻み。次の分 (秒は 00) から探索開始
+      let next_min_sec = (current_epoch_sec / 60 + 1) * 60;
+      let mut dt = epoch_to_datetime(next_min_sec);
+      dt.second = 0;
+
+      // 最大探索期間: 8 年 (うるう年 2/29 周期を包含しつつ日・時ジャンプで高速走査)
+      let start_year = dt.year;
+      let max_steps = 100000;
+      let mut step = 0;
+
+      while step < max_steps && dt.year - start_year <= 8 {
+        let mon_ok = mask_has_bit(pat.mon_mask, dt.month);
+        let dom_ok = mask_has_bit(pat.dom_mask, dt.day);
+        let dow_ok = mask_has_bit(pat.dow_mask, dt.day_of_week);
+
+        // 標準 cron (Cronie) セマンティクス:
+        // DOM または DOW のいずれかがワイルドカード構文 ('*' または '*/step' など) を含む場合は双方が一致 (AND)
+        // 双方がワイルドカード構文を含まずに制限されている場合はどちらか一方が一致 (OR)
+        let mut day_ok = false;
+        if pat.dom_star || pat.dow_star {
+          day_ok = dom_ok && dow_ok;
+        } else {
+          day_ok = dom_ok || dow_ok;
+        }
+
+        if !mon_ok || !day_ok {
+          // 月・日・曜日が不一致の場合は翌日 00:00 へジャンプ
+          dt.minute = 0;
+          dt.hour = 0;
+          dt.day = dt.day + 1;
+          dt.day_of_week = (dt.day_of_week + 1) % 7;
+          let dim = days_in_month(dt.year, dt.month);
+          if dt.day > dim {
+            dt.day = 1;
+            dt.month = dt.month + 1;
+            if dt.month > 12 {
+              dt.month = 1;
+              dt.year = dt.year + 1;
+            }
+          }
+        } else {
+          let hour_ok = mask_has_bit(pat.hour_mask, dt.hour);
+          if !hour_ok {
+            // 時が不一致の場合は次の時 00 分へ進める
+            dt.minute = 0;
+            dt.hour = dt.hour + 1;
+            if dt.hour >= 24 {
+              dt.hour = 0;
+              dt.day = dt.day + 1;
+              dt.day_of_week = (dt.day_of_week + 1) % 7;
+              let dim = days_in_month(dt.year, dt.month);
+              if dt.day > dim {
+                dt.day = 1;
+                dt.month = dt.month + 1;
+                if dt.month > 12 {
+                  dt.month = 1;
+                  dt.year = dt.year + 1;
+                }
+              }
+            }
+          } else {
+            let min_ok = mask_has_bit(pat.min_mask, dt.minute);
+            if min_ok {
+              return Ok(datetime_to_epoch(&dt));
+            }
+            // 分が不一致の場合は次の 1 分へ進める
+            dt.minute = dt.minute + 1;
+            if dt.minute >= 60 {
+              dt.minute = 0;
+              dt.hour = dt.hour + 1;
+              if dt.hour >= 24 {
+                dt.hour = 0;
+                dt.day = dt.day + 1;
+                dt.day_of_week = (dt.day_of_week + 1) % 7;
+                let dim = days_in_month(dt.year, dt.month);
+                if dt.day > dim {
+                  dt.day = 1;
+                  dt.month = dt.month + 1;
+                  if dt.month > 12 {
+                    dt.month = 1;
+                    dt.year = dt.year + 1;
+                  }
+                }
+              }
+            }
+          }
+        }
+        step = step + 1;
+      }
+
+      return Err(err_limit_exceeded());
+    }
+    None => {
+      return Err(err_invalid_value());
+    }
+  }
+}
+
+// =============================================================================
+// 並行数の受付判定の状態機械 (ADR 0069 決定 3, 5)
+// =============================================================================
+
+pub struct ActiveCall {
+  call_id: String,
+  function_name: String,
+  version: String,
+  start_at: Int,
+}
+
+pub struct FuncActiveCount {
+  name: String,
+  count: Int,
+}
+
+pub struct ConcurrencyManager {
+  node_limit: Int,
+  func_limit: Int,
+  node_active: Int,
+  func_counts: List<FuncActiveCount>,
+}
+
+pub enum AdmissionResult {
+  Accepted(ActiveCall),
+  FunctionLimitExceeded(Int),  // 429
+  NodeLimitExceeded(Int),  // 503
+}
+
+pub fn concurrency_manager_new(node_limit: Int, func_limit: Int) -> ConcurrencyManager
+  intent "並行数管理状態機械を作成する (既定: ノード 16, 関数ごと 4)"
+  requires none
+  ensures none
+  effects none
+{
+  let mut n_lim = node_limit;
+  if n_lim < 1 {
+    n_lim = default_node_concurrency_limit();
+  }
+  let mut f_lim = func_limit;
+  if f_lim < 1 {
+    f_lim = default_function_concurrency_limit();
+  }
+
+  return ConcurrencyManager { node_limit: n_lim, func_limit: f_lim, node_active: 0, func_counts: List.new() };
+}
+
+pub fn concurrency_admit(mgr: &mut ConcurrencyManager, call_id: String, name: &String, version: &String, now_sec: Int) -> AdmissionResult
+  intent "関数の呼び出しを受付判定する。待ち行列は持たず超過時は即座に 429 / 503 を返す"
+  requires none
+  ensures none
+  effects none
+{
+  // 1. 関数ごとの並行数チェック
+  let mut f_count = 0;
+  let mut i = 0;
+  while i < mgr.func_counts.len() {
+    match mgr.func_counts.get(i) {
+      Some(fc) => {
+        if fc.name == name {
+          f_count = fc.count;
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+
+  if f_count >= mgr.func_limit {
+    return AdmissionResult.FunctionLimitExceeded(err_concurrency_function());
+  }
+
+  // 2. ノード全体の並行数チェック
+  if mgr.node_active >= mgr.node_limit {
+    return AdmissionResult.NodeLimitExceeded(err_concurrency_node());
+  }
+
+  // 3. 受付確定: カウントを加算し、呼び出し時点の版を固定束縛した ActiveCall を返す
+  mgr.node_active = mgr.node_active + 1;
+
+  let mut updated_func_counts = List.new();
+  let mut found_func = false;
+  let mut j = 0;
+  while j < mgr.func_counts.len() {
+    match mgr.func_counts.get(j) {
+      Some(fc) => {
+        if fc.name == name {
+          updated_func_counts.push(FuncActiveCount { name: fc.name.clone(), count: fc.count + 1 });
+          found_func = true;
+        } else {
+          updated_func_counts.push(fc.clone());
+        }
+      }
+      None => {}
+    }
+    j = j + 1;
+  }
+  if !found_func {
+    updated_func_counts.push(FuncActiveCount { name: name.clone(), count: 1 });
+  }
+  mgr.func_counts = updated_func_counts;
+
+  return AdmissionResult.Accepted(ActiveCall { call_id: call_id, function_name: name.clone(), version: version.clone(), start_at: now_sec });
+}
+
+pub fn concurrency_release(mgr: &mut ConcurrencyManager, call: &ActiveCall)
+  intent "呼び出し終了時に並行数カウントを解放する"
+  requires none
+  ensures none
+  effects none
+{
+  if mgr.node_active > 0 {
+    mgr.node_active = mgr.node_active - 1;
+  }
+
+  let mut updated_func_counts = List.new();
+  let mut i = 0;
+  while i < mgr.func_counts.len() {
+    match mgr.func_counts.get(i) {
+      Some(fc) => {
+        if fc.name == call.function_name {
+          let new_c = fc.count - 1;
+          if new_c > 0 {
+            updated_func_counts.push(FuncActiveCount { name: fc.name.clone(), count: new_c });
+          }
+        } else {
+          updated_func_counts.push(fc.clone());
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  mgr.func_counts = updated_func_counts;
+}
+
+// ゲッター関数
+pub fn active_call_version(call: &ActiveCall) -> String
+  intent "ActiveCall の版を取得する"
+  requires none
+  ensures none
+  effects none
+{
+  return call.version.clone();
+}
+
+pub fn active_call_name(call: &ActiveCall) -> String
+  intent "ActiveCall の関数名を取得する"
+  requires none
+  ensures none
+  effects none
+{
+  return call.function_name.clone();
+}
+
+pub fn active_call_id(call: &ActiveCall) -> String
+  intent "ActiveCall の ID を取得する"
+  requires none
+  ensures none
+  effects none
+{
+  return call.call_id.clone();
+}
+
+pub fn declaration_name(decl: &FunctionDeclaration) -> String
+  intent "宣言の関数名を取得する"
+  requires none
+  ensures none
+  effects none
+{
+  return decl.name.clone();
+}
+
+pub fn declaration_version(decl: &FunctionDeclaration) -> String
+  intent "宣言の版を取得する"
+  requires none
+  ensures none
+  effects none
+{
+  return decl.version.clone();
+}
+
+pub fn declaration_image_digest(decl: &FunctionDeclaration) -> String
+  intent "宣言の digest を取得する"
+  requires none
+  ensures none
+  effects none
+{
+  return decl.image_digest.clone();
+}
+
+pub fn declaration_timeout(decl: &FunctionDeclaration) -> Int
+  intent "宣言の実行時間上限 (秒) を取得する"
+  requires none
+  ensures none
+  effects none
+{
+  return decl.resources.timeout_seconds;
+}
+
+pub fn declaration_memory(decl: &FunctionDeclaration) -> Int
+  intent "宣言のメモリ上限 (バイト) を取得する"
+  requires none
+  ensures none
+  effects none
+{
+  return decl.resources.memory_bytes;
+}
+
+pub fn declaration_pids(decl: &FunctionDeclaration) -> Int
+  intent "宣言の pids 上限を取得する"
+  requires none
+  ensures none
+  effects none
+{
+  return decl.resources.pids_limit;
+}
+
+pub fn declaration_tmp(decl: &FunctionDeclaration) -> Int
+  intent "宣言の一時領域上限 (バイト) を取得する"
+  requires none
+  ensures none
+  effects none
+{
+  return decl.resources.tmp_bytes;
+}
+
+pub fn declaration_log(decl: &FunctionDeclaration) -> Int
+  intent "宣言のログ上限 (バイト) を取得する"
+  requires none
+  ensures none
+  effects none
+{
+  return decl.resources.log_bytes;
+}
+
+pub fn invocation_id(env: &InvocationEnvelope) -> String
+  intent "呼び出し封筒の ID を取得する"
+  requires none
+  ensures none
+  effects none
+{
+  return env.invocation_id.clone();
+}
+
+pub fn invocation_payload(env: &InvocationEnvelope) -> String
+  intent "呼び出し封筒の本文を取得する"
+  requires none
+  ensures none
+  effects none
+{
+  return env.payload.clone();
+}
+
+pub fn result_status(env: &ResultEnvelope) -> Int
+  intent "結果封筒の状態コードを取得する"
+  requires none
+  ensures none
+  effects none
+{
+  return env.status_code;
+}
+
+pub fn result_payload(env: &ResultEnvelope) -> String
+  intent "結果封筒の本文を取得する"
+  requires none
+  ensures none
+  effects none
+{
+  return env.payload.clone();
+}
+
+pub fn result_is_written(env: &ResultEnvelope) -> Bool
+  intent "結果封筒が書き込み済みかを取得する"
+  requires none
+  ensures none
+  effects none
+{
+  return env.written;
+}
