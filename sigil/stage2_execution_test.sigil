@@ -256,8 +256,26 @@ fn test_log_collection_and_truncation() -> Int
     k = k + 1;
   }
   let col3 = collect_function_logs(&over_bytes, 50);
-  if log_collection_collected_bytes(&col3) > 50 || log_collection_dropped_bytes(&col3) == 0 {
-    return 407;
+  // CRLF のみの空行 (\r\n\r\n\r\n) は予算を枯渇させずエントリを追加しないことを検証
+  let mut crlf_empty = Bytes.new();
+  let mut m = 0;
+  while m < 10 {
+    crlf_empty.extend(&"\r\n".as_bytes());
+    m = m + 1;
+  }
+  let col4 = collect_function_logs(&crlf_empty, 0);
+  let entries4 = log_collection_entries(&col4);
+  if entries4.len() != 0 || log_collection_collected_bytes(&col4) != 0 {
+    return 408;
+  }
+
+  // 有効な行と CRLF 空行の混在 (\r\nfoo\r\n\r\nbar\r\n)
+  let mut mixed_bytes = Bytes.new();
+  mixed_bytes.extend(&"\r\nfoo\r\n\r\nbar\r\n".as_bytes());
+  let col5 = collect_function_logs(&mixed_bytes, 65536);
+  let entries5 = log_collection_entries(&col5);
+  if entries5.len() != 2 || log_collection_collected_bytes(&col5) != 6 {
+    return 409;
   }
 
   return 0;

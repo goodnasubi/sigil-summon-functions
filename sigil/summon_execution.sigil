@@ -371,34 +371,37 @@ pub fn collect_function_logs(stderr_data: &Bytes, max_log_bytes: Int) -> Functio
           line_len = line_len - 1;
         }
 
-        let mut was_truncated = false;
-        let mut actual_take = line_len;
-        if actual_take > max_line_len {
-          actual_take = max_line_len;
-          was_truncated = true;
-        }
+        // ゼロ長レコード (CRLF のみの空行など) は予算判定・エントリ追加前に破棄する
+        if line_len > 0 {
+          let mut was_truncated = false;
+          let mut actual_take = line_len;
+          if actual_take > max_line_len {
+            actual_take = max_line_len;
+            was_truncated = true;
+          }
 
-        if collected_bytes + actual_take <= max_log_bytes {
-          let mut line_bytes = Bytes.new();
-          let mut b_idx = 0;
-          while b_idx < actual_take {
-            line_bytes.push(stderr_data.get(line_start + b_idx).unwrap_or(0));
-            b_idx = b_idx + 1;
-          }
-          let mut line_str = "[non-utf8 log]";
-          match line_bytes.to_string_utf8() {
-            Ok(s) => {
-              line_str = s;
+          if collected_bytes + actual_take <= max_log_bytes {
+            let mut line_bytes = Bytes.new();
+            let mut b_idx = 0;
+            while b_idx < actual_take {
+              line_bytes.push(stderr_data.get(line_start + b_idx).unwrap_or(0));
+              b_idx = b_idx + 1;
             }
-            Err(_) => {}
+            let mut line_str = "[non-utf8 log]";
+            match line_bytes.to_string_utf8() {
+              Ok(s) => {
+                line_str = s;
+              }
+              Err(_) => {}
+            }
+            entries.push(FunctionLogEntry { line: line_str, stream: "app".clone(), truncated: was_truncated });
+            collected_bytes = collected_bytes + actual_take;
+            if was_truncated {
+              dropped_bytes = dropped_bytes + (line_len - actual_take);
+            }
+          } else {
+            dropped_bytes = dropped_bytes + line_len;
           }
-          entries.push(FunctionLogEntry { line: line_str, stream: "app".clone(), truncated: was_truncated });
-          collected_bytes = collected_bytes + actual_take;
-          if was_truncated {
-            dropped_bytes = dropped_bytes + (line_len - actual_take);
-          }
-        } else {
-          dropped_bytes = dropped_bytes + line_len;
         }
       }
       line_start = i + 1;
