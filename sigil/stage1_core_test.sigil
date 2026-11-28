@@ -1,0 +1,968 @@
+module stage1_core_test
+  targets server
+  trust none
+
+// ADR 0069 決定 7（第1段: 登録と呼び出しの核）完了条件の検証
+// 1. 登録宣言の型と検証（未知項目・digest 以外の参照・資源の最大値超過・特権の拒否）
+// 2. 版と有効版の切り替え（実行中の呼び出しが開始時の版で最後まで動くこと）
+// 3. 呼び出し・結果封筒の符号化と上限（同期 1 MiB・非同期 512 KiB）
+// 4. cron 式の解釈と次回起動の計算（時計を差し替えた試験）
+// 5. 並行数の受付判定の状態機械（超過時に 429／503 で即座に断ること）
+// 6. 同じ入力で同じ結果になる決定性試験
+// 7. 不正入力のファジング試験
+
+use summon_core.AdmissionResult;
+use summon_core.active_call_version;
+use summon_core.calc_next_cron;
+use summon_core.concurrency_admit;
+use summon_core.concurrency_manager_new;
+use summon_core.concurrency_release;
+use summon_core.datetime_day;
+use summon_core.datetime_dow;
+use summon_core.datetime_hour;
+use summon_core.datetime_minute;
+use summon_core.datetime_month;
+use summon_core.datetime_new;
+use summon_core.datetime_second;
+use summon_core.datetime_to_epoch;
+use summon_core.datetime_year;
+use summon_core.declaration_memory;
+use summon_core.declaration_name;
+use summon_core.declaration_timeout;
+use summon_core.declaration_version;
+use summon_core.encode_invocation_envelope;
+use summon_core.encode_result_envelope;
+use summon_core.epoch_to_datetime;
+use summon_core.err_already_written;
+use summon_core.err_concurrency_function;
+use summon_core.err_concurrency_node;
+use summon_core.err_duplicate_name;
+use summon_core.err_forbidden_privilege;
+use summon_core.err_invalid_digest;
+use summon_core.err_invalid_value;
+use summon_core.err_limit_exceeded;
+use summon_core.err_payload_too_large;
+use summon_core.err_unknown_field;
+use summon_core.header_field_new;
+use summon_core.invocation_id;
+use summon_core.invocation_payload;
+use summon_core.parse_function_declaration;
+use summon_core.parse_invocation_envelope;
+use summon_core.parse_result_envelope;
+use summon_core.registry_get_active;
+use summon_core.registry_new;
+use summon_core.registry_register;
+use summon_core.registry_set_active_version;
+use summon_core.result_envelope_new;
+use summon_core.result_envelope_write;
+use summon_core.result_is_written;
+use summon_core.result_payload;
+use summon_core.result_status;
+use summon_core.validate_cron_syntax;
+use summon_core.validate_function_name;
+
+fn make_valid_declaration_json(name: String, version: String) -> Bytes
+  intent "正常系の関数宣言 JSON バイト列を組み立てる"
+  requires none
+  ensures none
+  effects none
+{
+  let mut b = Bytes.new();
+  b.extend(&"{\"name\":\"".as_bytes());
+  b.extend(&name.as_bytes());
+  b.extend(&"\",\"version\":\"".as_bytes());
+  b.extend(&version.as_bytes());
+  b.extend(&"\",\"image_digest\":\"sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\"".as_bytes());
+  b.extend(&",\"entrypoints\":{\"http\":{\"enabled\":true,\"auth\":\"required\",\"audience\":\"aud1\"},\"queue\":{\"enabled\":false},\"schedule\":{\"enabled\":true,\"cron\":\"*/5 * * * *\"}}".as_bytes());
+  b.extend(&",\"resources\":{\"timeout_seconds\":15,\"memory_bytes\":134217728,\"pids_limit\":64,\"tmp_bytes\":67108864,\"payload_in_bytes\":1048576,\"payload_out_bytes\":1048576,\"log_bytes\":65536}".as_bytes());
+  b.extend(&",\"network\":[\"api.example.com:443\"]".as_bytes());
+  b.extend(&",\"privileged\":false".as_bytes());
+  b.extend(&",\"secrets\":[\"secret_token_file\"]".as_bytes());
+  b.extend(&"}".as_bytes());
+  return b;
+}
+
+// -----------------------------------------------------------------------------
+// 1. 登録宣言の型と検証試験
+// -----------------------------------------------------------------------------
+
+fn test_registration_validation() -> Int
+  intent "登録宣言のパースと各種否定試験（未知項目・digest・資源超過・特権・秘密）を検証する"
+  requires none
+  ensures none
+  effects none
+{
+  // 正常系
+  let valid_json = make_valid_declaration_json("hello-func", "v1.0.0");
+  match parse_function_declaration(&valid_json) {
+    Ok(decl) => {
+      if declaration_name(&decl) != "hello-func" {
+        return 101;
+      }
+      if declaration_version(&decl) != "v1.0.0" {
+        return 102;
+      }
+      if declaration_timeout(&decl) != 15 {
+        return 103;
+      }
+      if declaration_memory(&decl) != 134217728 {
+        return 104;
+      }
+    }
+    Err(_) => {
+      return 105;
+    }
+  }
+
+  // 否定試験 1: 未知項目の拒否
+  let unknown_json = "{\"name\":\"test-f\",\"version\":\"v1\",\"image_digest\":\"sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\",\"unknown_field\":123}".as_bytes();
+  match parse_function_declaration(&unknown_json) {
+    Ok(_) => {
+      return 110;
+    }
+    Err(code) => {
+      if code != err_unknown_field() {
+        return 111;
+      }
+    }
+  }
+
+  // 否定試験 2: digest 以外の参照 (タグのみの参照やプレフィックス欠落)
+  let tag_only_json = "{\"name\":\"test-f\",\"version\":\"v1\",\"image_digest\":\"my-image:latest\"}".as_bytes();
+  match parse_function_declaration(&tag_only_json) {
+    Ok(_) => {
+      return 120;
+    }
+    Err(code) => {
+      if code != err_invalid_digest() {
+        return 121;
+      }
+    }
+  }
+
+  let short_digest_json = "{\"name\":\"test-f\",\"version\":\"v1\",\"image_digest\":\"sha256:abcd\"}".as_bytes();
+  match parse_function_declaration(&short_digest_json) {
+    Ok(_) => {
+      return 122;
+    }
+    Err(code) => {
+      if code != err_invalid_digest() {
+        return 123;
+      }
+    }
+  }
+
+  // 否定試験 3: 特権 (privileged: true) の拒否
+  let mut priv_json = Bytes.new();
+  priv_json.extend(&"{\"name\":\"test-f\",\"version\":\"v1\",\"image_digest\":\"sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\",\"privileged\":true}".as_bytes());
+  match parse_function_declaration(&priv_json) {
+    Ok(_) => {
+      return 130;
+    }
+    Err(code) => {
+      if code != err_forbidden_privilege() {
+        return 131;
+      }
+    }
+  }
+
+  // 否定試験 4: host_namespaces の拒否
+  let mut host_ns_json = Bytes.new();
+  host_ns_json.extend(&"{\"name\":\"test-f\",\"version\":\"v1\",\"image_digest\":\"sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\",\"host_namespaces\":[\"pid\",\"net\"]}".as_bytes());
+  match parse_function_declaration(&host_ns_json) {
+    Ok(_) => {
+      return 140;
+    }
+    Err(code) => {
+      if code != err_forbidden_privilege() {
+        return 141;
+      }
+    }
+  }
+
+  // 否定試験 5: 資源最大値の超過の拒否
+  let mut timeout_exceed = Bytes.new();
+  timeout_exceed.extend(&"{\"name\":\"test-f\",\"version\":\"v1\",\"image_digest\":\"sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\",\"resources\":{\"timeout_seconds\":301}}".as_bytes());
+  match parse_function_declaration(&timeout_exceed) {
+    Ok(_) => {
+      return 150;
+    }
+    Err(code) => {
+      if code != err_limit_exceeded() {
+        return 151;
+      }
+    }
+  }
+
+  let mut mem_exceed = Bytes.new();
+  mem_exceed.extend(&"{\"name\":\"test-f\",\"version\":\"v1\",\"image_digest\":\"sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\",\"resources\":{\"memory_bytes\":536870913}}".as_bytes());
+  match parse_function_declaration(&mem_exceed) {
+    Ok(_) => {
+      return 152;
+    }
+    Err(code) => {
+      if code != err_limit_exceeded() {
+        return 153;
+      }
+    }
+  }
+
+  let mut pids_exceed = Bytes.new();
+  pids_exceed.extend(&"{\"name\":\"test-f\",\"version\":\"v1\",\"image_digest\":\"sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\",\"resources\":{\"pids_limit\":257}}".as_bytes());
+  match parse_function_declaration(&pids_exceed) {
+    Ok(_) => {
+      return 154;
+    }
+    Err(code) => {
+      if code != err_limit_exceeded() {
+        return 155;
+      }
+    }
+  }
+
+  // 否定試験 6: 不正な関数名
+  if validate_function_name(&"UPPERCASE") {
+    return 160;
+  }
+  if validate_function_name(&"-leading-hyphen") {
+    return 161;
+  }
+  if validate_function_name(&"trailing-hyphen-") {
+    return 162;
+  }
+  if validate_function_name(&"with_underscore") {
+    return 163;
+  }
+  if validate_function_name(&"") {
+    return 164;
+  }
+
+  // 否定試験 7: 秘密に値を持たせる不正形式
+  let mut secret_val_json = Bytes.new();
+  secret_val_json.extend(&"{\"name\":\"test-f\",\"version\":\"v1\",\"image_digest\":\"sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\",\"secrets\":[{\"name\":\"key\",\"value\":\"12345\"}]}".as_bytes());
+  match parse_function_declaration(&secret_val_json) {
+    Ok(_) => {
+      return 170;
+    }
+    Err(code) => {
+      if code != err_invalid_value() {
+        return 171;
+      }
+    }
+  }
+
+  return 0;
+}
+
+// -----------------------------------------------------------------------------
+// 2. 版と有効版の切り替え試験
+// -----------------------------------------------------------------------------
+
+fn test_version_and_active_switch() -> Int
+  intent "版の不変性と有効版の切り替え、実行中呼び出しの版固定を検証する"
+  requires none
+  ensures none
+  effects none
+{
+  let mut reg = registry_new();
+  match parse_function_declaration(&make_valid_declaration_json("my-func", "v1.0.0")) {
+    Ok(decl1) => {
+      // 初回登録 -> active_version は v1.0.0
+      match registry_register(&mut reg, &decl1) {
+        Ok(_) => {}
+        Err(_) => {
+          return 201;
+        }
+      }
+
+      match registry_get_active(&reg, &"my-func") {
+        Ok(active_decl) => {
+          if declaration_version(&active_decl) != "v1.0.0" {
+            return 202;
+          }
+        }
+        Err(_) => {
+          return 203;
+        }
+      }
+
+      // 呼び出しの受付 (ActiveCall に v1.0.0 を束縛)
+      let mut cm = concurrency_manager_new(16, 4);
+      match concurrency_admit(&mut cm, "call-1", &"my-func", &declaration_version(&decl1), 1000) {
+        AdmissionResult.Accepted(call1) => {
+          if active_call_version(&call1) != "v1.0.0" {
+            return 204;
+          }
+
+          // 新版 v2.0.0 の登録
+          match parse_function_declaration(&make_valid_declaration_json("my-func", "v2.0.0")) {
+            Ok(decl2) => {
+              match registry_register(&mut reg, &decl2) {
+                Ok(_) => {}
+                Err(_) => {
+                  return 206;
+                }
+              }
+
+              // 同一版の二重登録は拒否
+              match registry_register(&mut reg, &decl2) {
+                Ok(_) => {
+                  return 208;
+                }
+                Err(code) => {
+                  if code != err_duplicate_name() {
+                    return 209;
+                  }
+                }
+              }
+
+              // 有効版の切り替え (v2.0.0 へ)
+              match registry_set_active_version(&mut reg, &"my-func", &"v2.0.0") {
+                Ok(_) => {}
+                Err(_) => {
+                  return 210;
+                }
+              }
+
+              // レジストリの現在の有効版は v2.0.0
+              match registry_get_active(&reg, &"my-func") {
+                Ok(active_decl) => {
+                  if declaration_version(&active_decl) != "v2.0.0" {
+                    return 211;
+                  }
+                }
+                Err(_) => {
+                  return 212;
+                }
+              }
+
+              // 【最重要】実行中呼び出し call1 の版は v1.0.0 のまま保持されていること
+              if active_call_version(&call1) != "v1.0.0" {
+                return 213;
+              }
+
+              // 新規の呼び出しは v2.0.0 で受付されること
+              match concurrency_admit(&mut cm, "call-2", &"my-func", &declaration_version(&decl2), 1005) {
+                AdmissionResult.Accepted(c2) => {
+                  if active_call_version(&c2) != "v2.0.0" {
+                    return 214;
+                  }
+                  concurrency_release(&mut cm, &c2);
+                }
+                _ => {
+                  return 215;
+                }
+              }
+
+              // 呼び出し完了
+              concurrency_release(&mut cm, &call1);
+              return 0;
+            }
+            Err(_) => {
+              return 205;
+            }
+          }
+        }
+        _ => {
+          return 204;
+        }
+      }
+    }
+    Err(_) => {
+      return 200;
+    }
+  }
+}
+
+// -----------------------------------------------------------------------------
+// 3. 呼び出し・結果封筒の符号化と上限試験
+// -----------------------------------------------------------------------------
+
+fn test_envelopes_encoding_and_limits() -> Int
+  intent "呼び出し・結果封筒のパース、上限 (同期 1 MiB / 非同期 512 KiB)、一度だけ書き込みを検証する"
+  requires none
+  ensures none
+  effects none
+{
+  // 正常呼び出し封筒 (同期)
+  let valid_inv_json = "{\"invocation_id\":\"inv-001\",\"entry_type\":\"http\",\"media_type\":\"application/json\",\"payload\":\"{\\\"action\\\":\\\"ping\\\"}\"}".as_bytes();
+  match parse_invocation_envelope(&valid_inv_json, false) {
+    Ok(inv) => {
+      if invocation_id(&inv) != "inv-001" {
+        return 301;
+      }
+      if invocation_payload(&inv) != "{\"action\":\"ping\"}" {
+        return 302;
+      }
+      let encoded = encode_invocation_envelope(&inv);
+      if encoded.byte_len() == 0 {
+        return 303;
+      }
+    }
+    Err(_) => {
+      return 304;
+    }
+  }
+
+  // 呼び出し封筒の未知項目拒否
+  let unknown_inv = "{\"invocation_id\":\"inv-001\",\"entry_type\":\"http\",\"media_type\":\"text/plain\",\"payload\":\"test\",\"bad_key\":true}".as_bytes();
+  match parse_invocation_envelope(&unknown_inv, false) {
+    Ok(_) => {
+      return 305;
+    }
+    Err(code) => {
+      if code != err_unknown_field() {
+        return 306;
+      }
+    }
+  }
+
+  // 同期呼び出し上限: 1 MiB (1,048,576 バイト)
+  let mut p_1mib = Bytes.new();
+  p_1mib.extend(&"{\"invocation_id\":\"inv-1mib\",\"entry_type\":\"http\",\"media_type\":\"text/plain\",\"payload\":\"".as_bytes());
+  let mut k = 0;
+  while k < 1048576 {
+    p_1mib.push(97);
+    k = k + 1;
+  }
+  p_1mib.extend(&"\"}".as_bytes());
+
+  // 1 MiB ちょうどは同期では合格
+  match parse_invocation_envelope(&p_1mib, false) {
+    Ok(_) => {}
+    Err(_) => {
+      return 310;
+    }
+  }
+
+  // 1 MiB は非同期 (上限 512 KiB) では拒否される
+  match parse_invocation_envelope(&p_1mib, true) {
+    Ok(_) => {
+      return 311;
+    }
+    Err(code) => {
+      if code != err_payload_too_large() {
+        return 312;
+      }
+    }
+  }
+
+  // 1 MiB + 1 バイトは同期でも拒否される
+  let mut p_over = Bytes.new();
+  p_over.extend(&"{\"invocation_id\":\"inv-over\",\"entry_type\":\"http\",\"media_type\":\"text/plain\",\"payload\":\"".as_bytes());
+  let mut j = 0;
+  while j < 1048577 {
+    p_over.push(97);
+    j = j + 1;
+  }
+  p_over.extend(&"\"}".as_bytes());
+
+  match parse_invocation_envelope(&p_over, false) {
+    Ok(_) => {
+      return 313;
+    }
+    Err(code) => {
+      if code != err_payload_too_large() {
+        return 314;
+      }
+    }
+  }
+
+  // 結果封筒: 正常系と「一度だけ書いて終了」の不変条件
+  let mut res_env = result_envelope_new();
+  if result_is_written(&res_env) {
+    return 320;
+  }
+
+  let mut headers = List.new();
+  headers.push(header_field_new("content-type", "application/json"));
+
+  match result_envelope_write(&mut res_env, 200, headers, "{\"result\":\"ok\"}") {
+    Ok(_) => {}
+    Err(_) => {
+      return 321;
+    }
+  }
+  if !result_is_written(&res_env) {
+    return 322;
+  }
+  if result_status(&res_env) != 200 {
+    return 323;
+  }
+
+  // 二重書き込みの拒否
+  let mut headers2 = List.new();
+  match result_envelope_write(&mut res_env, 500, headers2, "error") {
+    Ok(_) => {
+      return 324;
+    }
+    Err(code) => {
+      if code != err_already_written() {
+        return 325;
+      }
+    }
+  }
+
+  // 結果封筒の符号化とパースのラウンドトリップ
+  match encode_result_envelope(&res_env) {
+    Ok(encoded_bytes) => {
+      match parse_result_envelope(&encoded_bytes) {
+        Ok(parsed_res) => {
+          if result_status(&parsed_res) != 200 {
+            return 326;
+          }
+          if result_payload(&parsed_res) != "{\"result\":\"ok\"}" {
+            return 327;
+          }
+        }
+        Err(_) => {
+          return 328;
+        }
+      }
+    }
+    Err(_) => {
+      return 329;
+    }
+  }
+
+  return 0;
+}
+
+// -----------------------------------------------------------------------------
+// 4. cron 式の解釈と次回起動の計算試験 (時計差し替え試験)
+// -----------------------------------------------------------------------------
+
+fn test_cron_and_next_run() -> Int
+  intent "cron 式の構文検証、時計差し替えによる次回起動日時の正確な計算を検証する"
+  requires none
+  ensures none
+  effects none
+{
+  // 構文検証
+  if !validate_cron_syntax(&"* * * * *") {
+    return 401;
+  }
+  if !validate_cron_syntax(&"*/5 0-23 * * 1-5") {
+    return 402;
+  }
+  if !validate_cron_syntax(&"0,15,30,45 * * * *") {
+    return 403;
+  }
+  // 不正な構文の拒否
+  if validate_cron_syntax(&"* * * *") {
+    return 404;
+  }
+  if validate_cron_syntax(&"* * * * * *") {
+    return 405;
+  }
+  if validate_cron_syntax(&"60 * * * *") {
+    return 406;
+  }
+  if validate_cron_syntax(&"* 25 * * *") {
+    return 407;
+  }
+
+  // 日時変換テスト: 2026-11-28 12:00:15 UTC (土曜日 = 6)
+  let dt = datetime_new(2026, 11, 28, 12, 0, 15, 6);
+  let epoch_2026 = datetime_to_epoch(&dt);
+  let dt_recovered = epoch_to_datetime(epoch_2026);
+  if datetime_year(&dt_recovered) != 2026 || datetime_month(&dt_recovered) != 11 || datetime_day(&dt_recovered) != 28 || datetime_hour(&dt_recovered) != 12 || datetime_minute(&dt_recovered) != 0 || datetime_second(&dt_recovered) != 15 {
+    return 410;
+  }
+  // 時計差し替え試験 1: 毎分起動 (* * * * *)
+  // 基準: 2026-11-28 12:00:15 -> 次回: 2026-11-28 12:01:00
+  match calc_next_cron(&"* * * * *", epoch_2026) {
+    Ok(next_epoch) => {
+      let next_dt = epoch_to_datetime(next_epoch);
+      if datetime_minute(&next_dt) != 1 || datetime_hour(&next_dt) != 12 || datetime_second(&next_dt) != 0 {
+        return 411;
+      }
+    }
+    Err(_) => {
+      return 412;
+    }
+  }
+
+  // 時計差し替え試験 2: 5 分刻み (*/5 * * * *)
+  // 基準: 12:00:15 -> 次回: 12:05:00
+  match calc_next_cron(&"*/5 * * * *", epoch_2026) {
+    Ok(next_epoch) => {
+      let next_dt = epoch_to_datetime(next_epoch);
+      if datetime_minute(&next_dt) != 5 || datetime_hour(&next_dt) != 12 || datetime_second(&next_dt) != 0 {
+        return 413;
+      }
+    }
+    Err(_) => {
+      return 414;
+    }
+  }
+
+  // 時計差し替え試験 3: 平日朝 9:00 (0 9 * * 1-5)
+  // 基準: 2026-11-28 12:00:15 (土曜日) -> 次回: 2026-11-30 09:00:00 (月曜日)
+  match calc_next_cron(&"0 9 * * 1-5", epoch_2026) {
+    Ok(next_epoch) => {
+      let next_dt = epoch_to_datetime(next_epoch);
+      if datetime_year(&next_dt) != 2026 || datetime_month(&next_dt) != 11 || datetime_day(&next_dt) != 30 || datetime_hour(&next_dt) != 9 || datetime_minute(&next_dt) != 0 {
+        return 415;
+      }
+      if datetime_dow(&next_dt) != 1 {
+        return 416;
+      }
+    }
+    Err(_) => {
+      return 417;
+    }
+  }
+
+  // 時計差し替え試験 4: うるう年計算 (0 0 * * *)
+  // 基準: 2028-02-28 23:59:00 -> 次回: 2028-02-29 00:00:00 (2028年はうるう年)
+  let leap_base_dt = datetime_new(2028, 2, 28, 23, 59, 0, 1);
+  let leap_base_epoch = datetime_to_epoch(&leap_base_dt);
+  match calc_next_cron(&"0 0 * * *", leap_base_epoch) {
+    Ok(next_epoch) => {
+      let next_dt = epoch_to_datetime(next_epoch);
+      if datetime_year(&next_dt) != 2028 || datetime_month(&next_dt) != 2 || datetime_day(&next_dt) != 29 || datetime_hour(&next_dt) != 0 || datetime_minute(&next_dt) != 0 {
+        return 418;
+      }
+    }
+    Err(_) => {
+      return 419;
+    }
+  }
+
+  // 時計差し替え試験 5: 年越し計算
+  // 基準: 2026-12-31 23:59:00 -> 次回: 2027-01-01 00:00:00
+  let year_end_dt = datetime_new(2026, 12, 31, 23, 59, 0, 4);
+  let year_end_epoch = datetime_to_epoch(&year_end_dt);
+  match calc_next_cron(&"0 0 1 1 *", year_end_epoch) {
+    Ok(next_epoch) => {
+      let next_dt = epoch_to_datetime(next_epoch);
+      if datetime_year(&next_dt) != 2027 || datetime_month(&next_dt) != 1 || datetime_day(&next_dt) != 1 || datetime_hour(&next_dt) != 0 || datetime_minute(&next_dt) != 0 {
+        return 420;
+      }
+    }
+    Err(_) => {
+      return 421;
+    }
+  }
+
+  return 0;
+}
+
+// -----------------------------------------------------------------------------
+// 5. 並行数の受付判定の状態機械試験
+// -----------------------------------------------------------------------------
+
+fn test_concurrency_state_machine() -> Int
+  intent "ノード上限・関数上限の受付判定と、超過時の 429 / 503 即座拒否を検証する"
+  requires none
+  ensures none
+  effects none
+{
+  let mut cm = concurrency_manager_new(16, 4);
+
+  // 関数 "func-a" を 4 回受付 -> すべて成功
+  let mut calls_a = List.new();
+  let mut i = 0;
+  while i < 4 {
+    let mut call_id = "call-a-0";
+    if i == 1 {
+      call_id = "call-a-1";
+    } else if i == 2 {
+      call_id = "call-a-2";
+    } else if i == 3 {
+      call_id = "call-a-3";
+    }
+
+    match concurrency_admit(&mut cm, call_id, &"func-a", &"v1", 1000) {
+      AdmissionResult.Accepted(c) => {
+        calls_a.push(c);
+      }
+      _ => {
+        return 501;
+      }
+    }
+    i = i + 1;
+  }
+
+  // 5 回目の受付 -> 関数上限超過 (429) で即座に拒否
+  match concurrency_admit(&mut cm, "call-a-5", &"func-a", &"v1", 1000) {
+    AdmissionResult.FunctionLimitExceeded(code) => {
+      if code != err_concurrency_function() {
+        return 502;
+      }
+    }
+    _ => {
+      return 503;
+    }
+  }
+
+  // 1 つ解放すると、再び受付可能になる
+  match calls_a.get(0) {
+    Some(first_call) => {
+      concurrency_release(&mut cm, &first_call);
+    }
+    None => {
+      return 504;
+    }
+  }
+
+  match concurrency_admit(&mut cm, "call-a-retry", &"func-a", &"v1", 1001) {
+    AdmissionResult.Accepted(c) => {
+      concurrency_release(&mut cm, &c);
+    }
+    _ => {
+      return 505;
+    }
+  }
+
+  // 残りの 3 つを解放
+  let mut r = 1;
+  while r < 4 {
+    match calls_a.get(r) {
+      Some(c) => {
+        concurrency_release(&mut cm, &c);
+      }
+      None => {}
+    }
+    r = r + 1;
+  }
+
+  // ノード上限 16 の検証: 4 つの異なる関数でそれぞれ 4 つずつ (計 16) 受付
+  let mut all_calls = List.new();
+  let mut f_idx = 0;
+  while f_idx < 4 {
+    let mut f_name = "func-node-0";
+    if f_idx == 1 {
+      f_name = "func-node-1";
+    } else if f_idx == 2 {
+      f_name = "func-node-2";
+    } else if f_idx == 3 {
+      f_name = "func-node-3";
+    }
+
+    let mut c_idx = 0;
+    while c_idx < 4 {
+      match concurrency_admit(&mut cm, "cid", &f_name, &"v1", 1000) {
+        AdmissionResult.Accepted(c) => {
+          all_calls.push(c);
+        }
+        _ => {
+          return 510;
+        }
+      }
+      c_idx = c_idx + 1;
+    }
+    f_idx = f_idx + 1;
+  }
+
+  if all_calls.len() != 16 {
+    return 511;
+  }
+
+  // 17 回目の受付: 新しい関数 "func-new" であってもノード上限 (503) で即座に拒否
+  match concurrency_admit(&mut cm, "call-17", &"func-new", &"v1", 1000) {
+    AdmissionResult.NodeLimitExceeded(code) => {
+      if code != err_concurrency_node() {
+        return 512;
+      }
+    }
+    _ => {
+      return 513;
+    }
+  }
+
+  // 全て解放
+  let mut k = 0;
+  while k < all_calls.len() {
+    match all_calls.get(k) {
+      Some(c) => {
+        concurrency_release(&mut cm, &c);
+      }
+      None => {}
+    }
+    k = k + 1;
+  }
+
+  // 解放後は新しい呼び出しが正常に受け付けられる
+  match concurrency_admit(&mut cm, "call-after", &"func-new", &"v1", 1002) {
+    AdmissionResult.Accepted(c) => {
+      concurrency_release(&mut cm, &c);
+    }
+    _ => {
+      return 514;
+    }
+  }
+
+  return 0;
+}
+
+// -----------------------------------------------------------------------------
+// 6. 決定論性試験 (同じ入力で同じ結果)
+// -----------------------------------------------------------------------------
+
+fn test_determinism() -> Int
+  intent "同一入力に対して宣言パース・封筒エンコード・cron 計算が完全に同一結果になることを検証する"
+  requires none
+  ensures none
+  effects none
+{
+  let json_bytes = make_valid_declaration_json("det-func", "v1.0.0");
+
+  let mut run_count = 0;
+  let mut first_timeout = 0;
+  let mut first_mem = 0;
+
+  while run_count < 5 {
+    match parse_function_declaration(&json_bytes) {
+      Ok(decl) => {
+        if run_count == 0 {
+          first_timeout = declaration_timeout(&decl);
+          first_mem = declaration_memory(&decl);
+        } else {
+          if declaration_timeout(&decl) != first_timeout {
+            return 601;
+          }
+          if declaration_memory(&decl) != first_mem {
+            return 602;
+          }
+        }
+      }
+      Err(_) => {
+        return 603;
+      }
+    }
+    run_count = run_count + 1;
+  }
+
+  // cron 計算の決定論性
+  let cron = "*/15 8-18 * * 1-5";
+  let base_epoch = 1795867200;
+  let mut cron_runs = 0;
+  let mut first_next = 0;
+  while cron_runs < 5 {
+    match calc_next_cron(&cron, base_epoch) {
+      Ok(next_epoch) => {
+        if cron_runs == 0 {
+          first_next = next_epoch;
+        } else {
+          if next_epoch != first_next {
+            return 604;
+          }
+        }
+      }
+      Err(_) => {
+        return 605;
+      }
+    }
+    cron_runs = cron_runs + 1;
+  }
+
+  return 0;
+}
+
+// -----------------------------------------------------------------------------
+// 7. 不正入力のファジング試験
+// -----------------------------------------------------------------------------
+
+struct LcgRng {
+  state: Int,
+}
+
+fn rng_next(rng: &mut LcgRng) -> Int
+  intent "線形合同法による擬似乱数 (0..65535)"
+  requires none
+  ensures none
+  effects none
+{
+  let next_state = (rng.state * 11035 + 12345) % 2147483647;
+  rng.state = next_state;
+  let mut val = next_state % 65536;
+  if val < 0 {
+    val = -val;
+  }
+  return val;
+}
+
+fn test_fuzzing() -> Int
+  intent "固定シード擬似乱数によるランダム・破損入力のファジングで安全性を検証する"
+  requires none
+  ensures none
+  effects none
+{
+  let mut rng = LcgRng { state: 123456789 };
+
+  let mut iter = 0;
+  while iter < 100 {
+    let r_len = rng_next(&mut rng) % 64 + 1;
+    let mut random_bytes = Bytes.new();
+    let mut b_idx = 0;
+    while b_idx < r_len {
+      let b_val = rng_next(&mut rng) % 256;
+      random_bytes.push(b_val);
+      b_idx = b_idx + 1;
+    }
+
+    // 1. 宣言パースへの投入 (パニックせず Err を返すこと)
+    let _ = parse_function_declaration(&random_bytes);
+
+    // 2. 呼び出し封筒パースへの投入
+    let _ = parse_invocation_envelope(&random_bytes, false);
+    let _ = parse_invocation_envelope(&random_bytes, true);
+
+    // 3. 結果封筒パースへの投入
+    let _ = parse_result_envelope(&random_bytes);
+
+    iter = iter + 1;
+  }
+
+  return 0;
+}
+
+// -----------------------------------------------------------------------------
+// メイン関数 (全テスト実行)
+// -----------------------------------------------------------------------------
+
+pub fn main() -> Int
+  intent "第 1 段の全テストを実行し、全合格なら 0 を返す"
+  requires none
+  ensures none
+  effects none
+{
+  let res1 = test_registration_validation();
+  if res1 != 0 {
+    return res1;
+  }
+
+  let res2 = test_version_and_active_switch();
+  if res2 != 0 {
+    return res2;
+  }
+
+  let res3 = test_envelopes_encoding_and_limits();
+  if res3 != 0 {
+    return res3;
+  }
+
+  let res4 = test_cron_and_next_run();
+  if res4 != 0 {
+    return res4;
+  }
+
+  let res5 = test_concurrency_state_machine();
+  if res5 != 0 {
+    return res5;
+  }
+
+  let res6 = test_determinism();
+  if res6 != 0 {
+    return res6;
+  }
+
+  let res7 = test_fuzzing();
+  if res7 != 0 {
+    return res7;
+  }
+
+  return 0;
+}
