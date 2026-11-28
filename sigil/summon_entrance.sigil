@@ -30,6 +30,13 @@ use summon_core.validate_function_name;
 use summon_execution.InvocationOutcome;
 use summon_execution.outcome_http_status;
 use summon_execution.outcome_success;
+use summon_observe.Observation;
+use summon_observe.log_fields;
+use summon_observe.new_observation;
+use summon_observe.observe_completion;
+use summon_observe.observe_concurrency;
+use summon_observe.observe_log;
+use summon_observe.observe_rejection;
 
 pub struct InvocationRecord {
   id: String,
@@ -45,6 +52,7 @@ pub struct Entrance {
   capacity: ConcurrencyManager,
   records: List<InvocationRecord>,
   allow_public_http: Bool,
+  observation: Observation,
 }
 
 pub struct PreparedInvocation {
@@ -52,6 +60,7 @@ pub struct PreparedInvocation {
   call: ActiveCall,
   envelope: Bytes,
   kind: String,
+  observation_id: String,
 }
 
 pub struct ScheduleCursor {
@@ -65,7 +74,7 @@ pub fn new_entrance(node_limit: Int, function_limit: Int, allow_public_http: Boo
   ensures none
   effects none
 {
-  return Entrance { registry: registry_new(), capacity: concurrency_manager_new(node_limit, function_limit), records: List.new(), allow_public_http: allow_public_http };
+  return Entrance { registry: registry_new(), capacity: concurrency_manager_new(node_limit, function_limit), records: List.new(), allow_public_http: allow_public_http, observation: new_observation(262144) };
 }
 
 fn concat(a: &String, b: &String) -> String
@@ -142,20 +151,142 @@ pub fn entrance_error(status: Int) -> HttpResponse
   return response;
 }
 
+fn rejection_reason(status: Int) -> String
+  intent "入口の拒否理由を固定値へ変換する"
+  requires none
+  ensures none
+  effects none
+{
+  if status == 401 {
+    return "unauthenticated";
+  }
+  if status == 403 {
+    return "forbidden";
+  }
+  if status == 404 {
+    return "not_found";
+  }
+  if status == 413 {
+    return "payload_too_large";
+  }
+  if status == 429 {
+    return "function_limit";
+  }
+  if status == 503 {
+    return "node_limit";
+  }
+  return "invalid_request";
+}
+
+fn safe_observation_id(id: &String) -> String
+  intent "実行ホストの識別子の形式と上限を確認する"
+  requires none
+  ensures none
+  effects none
+{
+  let bytes = id.as_bytes();
+  if bytes.byte_len() > 128 {
+    return "";
+  }
+  let mut i = 0;
+  while i < bytes.byte_len() {
+    let byte = bytes.get(i).unwrap_or(0);
+    let alnum = (byte >= 48 && byte <= 57) || (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122);
+    if !alnum && byte != 45 && byte != 95 {
+      return "";
+    }
+    i = i + 1;
+  }
+  return id.clone();
+}
+
+fn started(entrance: &mut Entrance, call: &PreparedInvocation, now: Int)
+  intent "実行開始を記録する"
+  requires none
+  ensures none
+  effects none
+{
+  let fields = log_fields(call.declaration.name.clone(), call.declaration.version.clone(), call.kind.clone(), "started", "", call.observation_id.clone());
+  observe_log(&mut entrance.observation, now, &"invocation_started", &fields, false, 0);
+}
+
+fn completed(entrance: &mut Entrance, call: &PreparedInvocation, status: Int, now: Int, outcome: Option<InvocationOutcome>)
+  intent "結果、時間、関数の診断ログを観測する"
+  requires none
+  ensures none
+  effects none
+{
+  let mut verdict = "error";
+  let mut reason = "execution_unavailable";
+  let mut duration = -1;
+  let mut cold_start = -1;
+  let mut logs_dropped = 0;
+  match outcome {
+    Some(value) => {
+      duration = value.duration_ms;
+      cold_start = value.cold_start_ms;
+      reason = "function_error";
+      if value.timed_out {
+        verdict = "timeout";
+        reason = "timeout";
+      } else if value.oom_killed {
+        verdict = "oom";
+        reason = "oom";
+      } else if !value.cleanup_ok {
+        reason = "cleanup_failed";
+      } else if value.success && status == value.http_status {
+        verdict = "success";
+        reason = "";
+      } else if value.success {
+        reason = "invalid_response";
+      }
+      if value.app_diagnostics {
+        logs_dropped = value.logs.dropped_bytes;
+        let fields = log_fields(call.declaration.name.clone(), call.declaration.version.clone(), call.kind.clone(), verdict.clone(), reason.clone(), call.observation_id.clone());
+        let mut i = 0;
+        while i < value.logs.entries.len() {
+          match value.logs.entries.get(i) {
+            Some(line) => {
+              observe_log(&mut entrance.observation, now, &line.line, &fields, true, 0);
+            }
+            None => {}
+          }
+          i = i + 1;
+        }
+      }
+    }
+    None => {}
+  }
+  let fields = log_fields(call.declaration.name.clone(), call.declaration.version.clone(), call.kind.clone(), verdict, reason, call.observation_id.clone());
+  observe_log(&mut entrance.observation, now, &"invocation_finished", &fields, false, logs_dropped);
+  observe_completion(&mut entrance.observation, &fields, duration, cold_start, logs_dropped);
+}
+
 fn prepare(entrance: &mut Entrance, decl: &FunctionDeclaration, id: String, kind: String, bytes: Bytes, now: Int) -> Result<PreparedInvocation, Int>
   intent "受付枠を取得し、開始時の版を固定する"
   requires none
   ensures none
   effects none
 {
-  return match concurrency_admit(&mut entrance.capacity, id, &decl.name, &decl.version, now) {
-    AdmissionResult.Accepted(call) => Ok(PreparedInvocation { declaration: decl.clone(), call: call, envelope: bytes, kind: kind }),
-    AdmissionResult.FunctionLimitExceeded(_) => Err(429),
-    AdmissionResult.NodeLimitExceeded(_) => Err(503),
-  };
+  match concurrency_admit(&mut entrance.capacity, id.clone(), &decl.name, &decl.version, now) {
+    AdmissionResult.Accepted(call) => {
+      observe_concurrency(&mut entrance.observation, entrance.capacity.node_active);
+      let prepared = PreparedInvocation { declaration: decl.clone(), call: call, envelope: bytes, kind: kind.clone(), observation_id: safe_observation_id(&id) };
+      if kind != "queue" {
+        started(&mut entrance, &prepared, now);
+      }
+      return Ok(prepared);
+    }
+    AdmissionResult.FunctionLimitExceeded(_) => {
+      return Err(429);
+    }
+    AdmissionResult.NodeLimitExceeded(_) => {
+      return Err(503);
+    }
+  }
 }
 
-pub fn prepare_http(entrance: &mut Entrance, request: &HttpRequest, key: &Secret, id: String, now: Int) -> Result<PreparedInvocation, Int>
+fn prepare_http_request(entrance: &mut Entrance, request: &HttpRequest, key: &Secret, id: String, now: Int) -> Result<PreparedInvocation, Int>
   intent "sigix から受けた POST を認証して同期実行に渡す"
   requires none
   ensures none
@@ -201,6 +332,34 @@ pub fn prepare_http(entrance: &mut Entrance, request: &HttpRequest, key: &Secret
   return prepare(&mut entrance, &decl, id, "http", encode_invocation_envelope(&env), now);
 }
 
+pub fn prepare_http(entrance: &mut Entrance, request: &HttpRequest, key: &Secret, id: String, now: Int) -> Result<PreparedInvocation, Int>
+  intent "HTTP の受付と拒否を記録する"
+  requires none
+  ensures none
+  effects none
+{
+  let verdict = prepare_http_request(&mut entrance, &request, &key, id.clone(), now);
+  match &verdict {
+    Err(status) => {
+      let mut fields = log_fields("", "", "http", "rejected", rejection_reason(status), safe_observation_id(&id));
+      let path = request.path();
+      if path.slice(0, 11).unwrap_or(Bytes.new()) == "/functions/".as_bytes() {
+        let name = path.slice(11, path.byte_len()).unwrap_or(Bytes.new()).to_string_utf8().unwrap_or("");
+        match registry_get_active(&entrance.registry, &name) {
+          Ok(decl) => {
+            fields.name = decl.name.clone();
+            fields.version = decl.version.clone();
+          }
+          Err(_) => {}
+        }
+      }
+      observe_rejection(&mut entrance.observation, now, &fields);
+    }
+    Ok(_) => {}
+  }
+  return verdict;
+}
+
 pub fn finish_invocation(entrance: &mut Entrance, invocation: &PreparedInvocation, status: Int, now: Int)
   intent "受付枠を解放して機密を含まない呼び出し記録を有限に保持する"
   requires none
@@ -208,6 +367,7 @@ pub fn finish_invocation(entrance: &mut Entrance, invocation: &PreparedInvocatio
   effects none
 {
   concurrency_release(&mut entrance.capacity, &invocation.call);
+  observe_concurrency(&mut entrance.observation, entrance.capacity.node_active);
   let mut retained = List.new();
   let mut i = 0;
   while i < entrance.records.len() {
@@ -241,7 +401,12 @@ pub fn schedule_tick(entrance: &mut Entrance, cursor: &mut ScheduleCursor, name:
   ensures none
   effects none
 {
-  let decl = registry_get_active(&entrance.registry, &name)?;
+  let selected = registry_get_active(&entrance.registry, &name);
+  if selected.is_err() {
+    let fields = log_fields("", "", "schedule", "rejected", "not_found", safe_observation_id(&id));
+    observe_rejection(&mut entrance.observation, now, &fields);
+  }
+  let decl = selected?;
   if !decl.entrypoints.schedule.enabled {
     return Ok(None);
   }
@@ -255,12 +420,14 @@ pub fn schedule_tick(entrance: &mut Entrance, cursor: &mut ScheduleCursor, name:
   }
   cursor.next = calc_next_cron(&decl.entrypoints.schedule.cron, cursor.next)?;
   let env = new_invocation_envelope(id.clone(), "schedule", "application/octet-stream", "", true);
-  match prepare(&mut entrance, &decl, id, "schedule", encode_invocation_envelope(&env), now) {
+  match prepare(&mut entrance, &decl, id.clone(), "schedule", encode_invocation_envelope(&env), now) {
     Ok(call) => {
       return Ok(Some(call));
     }
     Err(status) => {
       cursor.missed = cursor.missed + 1;
+      let fields = log_fields(decl.name.clone(), decl.version.clone(), "schedule", "rejected", rejection_reason(status), safe_observation_id(&id));
+      observe_rejection(&mut entrance.observation, now, &fields);
       return Err(status);
     }
   }
@@ -345,7 +512,7 @@ fn list_invocations(entrance: &Entrance, now: Int) -> Bytes
   return output;
 }
 
-pub fn admin_http(entrance: &mut Entrance, request: &HttpRequest, key: &Secret, now: Int, image_present: fn(&String) -> Bool) -> HttpResponse
+fn admin_request(entrance: &mut Entrance, request: &HttpRequest, key: &Secret, now: Int, image_present: fn(&String) -> Bool) -> HttpResponse
   intent "管理用 audience を検証したうえで登録と記録を操作する"
   requires none
   ensures none
@@ -366,7 +533,7 @@ pub fn admin_http(entrance: &mut Entrance, request: &HttpRequest, key: &Secret, 
     }
     if method == "POST" {
       return match parse_function_declaration(&request.body()) {
-        Ok(decl) => register_http(&mut entrance, &decl, image_present),
+        Ok(decl) => register_http(&mut entrance, &decl, now, image_present),
         Err(_) => entrance_error(400),
       };
     }
@@ -380,10 +547,16 @@ pub fn admin_http(entrance: &mut Entrance, request: &HttpRequest, key: &Secret, 
   }
   if method == "PUT" {
     let version = request.body().to_string_utf8().unwrap_or("");
-    return match registry_set_active_version(&mut entrance.registry, &name, &version) {
-      Ok(_) => entrance_error(204),
-      Err(_) => entrance_error(404),
-    };
+    match registry_set_active_version(&mut entrance.registry, &name, &version) {
+      Ok(_) => {
+        let fields = log_fields(name.clone(), version.clone(), "admin", "success", "", "");
+        observe_log(&mut entrance.observation, now, &"function_activated", &fields, false, 0);
+        return entrance_error(204);
+      }
+      Err(_) => {
+        return entrance_error(404);
+      }
+    }
   }
   if method == "DELETE" {
     let mut retained = List.new();
@@ -408,6 +581,20 @@ pub fn admin_http(entrance: &mut Entrance, request: &HttpRequest, key: &Secret, 
   return entrance_error(404);
 }
 
+pub fn admin_http(entrance: &mut Entrance, request: &HttpRequest, key: &Secret, now: Int, image_present: fn(&String) -> Bool) -> HttpResponse
+  intent "管理処理の応答を維持し、拒否を固定理由で記録する"
+  requires none
+  ensures none
+  effects of(image_present)
+{
+  let response = admin_request(&mut entrance, &request, &key, now, image_present);
+  if response.status() >= 400 {
+    let fields = log_fields("", "", "admin", "rejected", rejection_reason(response.status()), "");
+    observe_rejection(&mut entrance.observation, now, &fields);
+  }
+  return response;
+}
+
 pub fn queue_once(entrance: &mut Entrance, client: &mut Client, name: &String, now: Int, execute: fn(&PreparedInvocation) -> Option<InvocationOutcome>) -> Result<Bool, ClientError>
   intent "取得したジョブを実行してリーストークン付きで ACK または NACK する"
   requires none
@@ -424,7 +611,9 @@ pub fn queue_once(entrance: &mut Entrance, client: &mut Client, name: &String, n
       }
       let queue = concat(&"summon.", &name);
       match prepare(&mut entrance, &decl, "", "queue", Bytes.new(), now) {
-        Err(_) => {
+        Err(status) => {
+          let fields = log_fields(decl.name.clone(), decl.version.clone(), "queue", "rejected", rejection_reason(status), "");
+          observe_rejection(&mut entrance.observation, now, &fields);
           return Ok(false);
         }
         Ok(call) => {
@@ -435,10 +624,12 @@ pub fn queue_once(entrance: &mut Entrance, client: &mut Client, name: &String, n
             }
             Ok(None) => {
               concurrency_release(&mut entrance.capacity, &call.call);
+              observe_concurrency(&mut entrance.observation, entrance.capacity.node_active);
               return Ok(false);
             }
             Err(error) => {
               concurrency_release(&mut entrance.capacity, &call.call);
+              observe_concurrency(&mut entrance.observation, entrance.capacity.node_active);
               return Err(error);
             }
           }
@@ -457,12 +648,17 @@ fn settle_job(entrance: &mut Entrance, client: &mut Client, queue: &String, job:
   let mut call = invocation;
   let mut status = 400;
   let mut success = false;
+  let mut observed = None;
+  let mut invoked = false;
+  call.observation_id = int_to_bytes(job.id).to_string_utf8().unwrap_or("");
   match parse_queue_envelope(&job.payload) {
     Ok(env) => {
       if env.entry_type == "queue" && queue_payload_fits(&env.payload, declaration_payload_in(&call.declaration)) {
         call.call.call_id = env.invocation_id.clone();
         call.envelope = job.payload.clone();
         status = 503;
+        invoked = true;
+        started(&mut entrance, &call, now);
         match execute(&call) {
           Some(outcome) => {
             status = outcome_http_status(&outcome);
@@ -470,12 +666,19 @@ fn settle_job(entrance: &mut Entrance, client: &mut Client, queue: &String, job:
             if !outcome.cleanup_ok {
               status = 503;
             }
+            observed = Some(outcome);
           }
           None => {}
         }
       }
     }
     Err(_) => {}
+  }
+  if !invoked {
+    let fields = log_fields(call.declaration.name.clone(), call.declaration.version.clone(), "queue", "rejected", "invalid_request", call.observation_id.clone());
+    observe_rejection(&mut entrance.observation, now, &fields);
+  } else {
+    completed(&mut entrance, &call, status, now, observed);
   }
   finish_invocation(&mut entrance, &call, status, now);
   if success {
@@ -484,7 +687,7 @@ fn settle_job(entrance: &mut Entrance, client: &mut Client, queue: &String, job:
   return client.nack(&queue, job.id, &job.lease_token, call.declaration.retry_backoff_seconds);
 }
 
-fn register_http(entrance: &mut Entrance, decl: &FunctionDeclaration, image_present: fn(&String) -> Bool) -> HttpResponse
+fn register_http(entrance: &mut Entrance, decl: &FunctionDeclaration, now: Int, image_present: fn(&String) -> Bool) -> HttpResponse
   intent "宣言を登録する"
   requires none
   ensures none
@@ -501,10 +704,16 @@ fn register_http(entrance: &mut Entrance, decl: &FunctionDeclaration, image_pres
   if !image_present(&decl.image_digest) {
     return entrance_error(422);
   }
-  return match registry_register(&mut entrance.registry, &decl) {
-    Ok(_) => entrance_error(201),
-    Err(_) => entrance_error(409),
-  };
+  match registry_register(&mut entrance.registry, &decl) {
+    Ok(_) => {
+      let fields = log_fields(decl.name.clone(), decl.version.clone(), "admin", "success", "", "");
+      observe_log(&mut entrance.observation, now, &"function_registered", &fields, false, 0);
+      return entrance_error(201);
+    }
+    Err(_) => {
+      return entrance_error(409);
+    }
+  }
 }
 
 fn encode_base64(data: &Bytes) -> Bytes
@@ -649,7 +858,8 @@ pub fn invocation_http(entrance: &mut Entrance, request: &HttpRequest, key: &Sec
     }
     Ok(call) => {
       let mut response = entrance_error(503);
-      match execute(&call) {
+      let observed = execute(&call);
+      match &observed {
         None => {}
         Some(outcome) => {
           response = entrance_error(outcome_http_status(&outcome));
@@ -673,6 +883,7 @@ pub fn invocation_http(entrance: &mut Entrance, request: &HttpRequest, key: &Sec
           }
         }
       }
+      completed(&mut entrance, &call, response.status(), now, observed);
       finish_invocation(&mut entrance, &call, response.status(), now);
       return response;
     }
@@ -703,7 +914,8 @@ pub fn scheduled_once(entrance: &mut Entrance, cursor: &mut ScheduleCursor, name
     }
     Some(call) => {
       let mut status = 503;
-      match execute(&call) {
+      let observed = execute(&call);
+      match &observed {
         Some(outcome) => {
           if outcome.cleanup_ok {
             status = outcome_http_status(&outcome);
@@ -711,6 +923,7 @@ pub fn scheduled_once(entrance: &mut Entrance, cursor: &mut ScheduleCursor, name
         }
         None => {}
       }
+      completed(&mut entrance, &call, status, now, observed);
       finish_invocation(&mut entrance, &call, status, now);
       return Ok(true);
     }

@@ -1,0 +1,209 @@
+module stage4_observe_test
+  targets server
+  trust none
+
+use argus_receive.default_config;
+use argus_receive.listen_on;
+use argus_receive.open_hub;
+use argus_receive.serve;
+use argus_receive.share_hub;
+use argus_receive.with_listen;
+use argus_receive.with_test_clock;
+use summon_core.int_to_bytes;
+use summon_entrance.PreparedInvocation;
+use summon_entrance.admin_http;
+use summon_entrance.invocation_http;
+use summon_entrance.new_entrance;
+use summon_execution.InvocationOutcome;
+use summon_execution.create_invocation_cleanup_target;
+use summon_execution.evaluate_invocation_cleanup;
+use summon_execution.evaluate_invocation_outcome;
+use summon_execution.new_execution_result;
+use summon_execution.with_app_diagnostics;
+use summon_execution.with_cold_start;
+use summon_observe.account_export_loss;
+use summon_observe.new_observation;
+use summon_observe.send_export;
+use summon_observe.take_export;
+
+fn request(line: &String, body: &String) -> Result<HttpRequest, Int>
+  intent "実 HTTP パーサーに観測してはいけない固定試験入力を渡す"
+  requires none
+  ensures none
+  effects none
+{
+  let mut bytes = line.as_bytes();
+  bytes.extend(&" HTTP/1.1\r\nHost: 192.0.2.17\r\nAuthorization: Bearer sigil1.AAAAAAAAAGQAAAAAAAABLAAMc3VtbW9uLmFkbWluAAF4.E_A3SNHqWkiP9ewktERUWio2E4T2CdYQo3W9gt6uBaA\r\nX-Secret: PRIVATE_HEADER\r\nTraceparent: 00-ffffffffffffffffffffffffffffffff-aaaaaaaaaaaaaaaa-01\r\nContent-Length: ".as_bytes());
+  bytes.extend(&int_to_bytes(body.byte_len()));
+  bytes.extend(&"\r\n\r\n".as_bytes());
+  bytes.extend(&body.as_bytes());
+  let mut parser = http.parser(&http.default_limits());
+  return match parser.feed(&bytes, 0) {
+    Ok(HttpProgress.Done(req, _)) => Ok(req),
+    _ => Err(90),
+  };
+}
+
+fn image_exists(digest: &String) -> Bool
+  intent "試験用のイメージが展開済みとみなす"
+  requires none
+  ensures none
+  effects none
+{
+  return digest.byte_len() == 71;
+}
+
+fn execute(call: &PreparedInvocation) -> Option<InvocationOutcome>
+  intent "診断ログ、秘匿対象、時間切れと OOM を表す実行結果を返す"
+  requires none
+  ensures none
+  effects none
+{
+  let id = call.call.call_id.clone();
+  let target = create_invocation_cleanup_target(&"test", &"/tmp/test", &"/tmp/test/rootfs", 0);
+  match evaluate_invocation_cleanup(&target, &List.new()) {
+    Ok(cleanup) => {
+      let stdout = "{\"status_code\":201,\"headers\":[{\"name\":\"content-type\",\"value\":\"PRIVATE_RESPONSE_HEADER\"}],\"payload\":\"b2s=\"}".as_bytes();
+      let mut stderr_data = "{\"component\":\"another-service\",\"level\":\"error\",\"msg\":\"sample\"}\n".as_bytes();
+      if id == "long" {
+        stderr_data = Bytes.new();
+        let mut row = Bytes.new();
+        let mut i = 0;
+        while i < 4097 {
+          row.push(120);
+          i = i + 1;
+        }
+        row.push(10);
+        let mut n = 0;
+        while n < 17 {
+          stderr_data.extend(&row);
+          n = n + 1;
+        }
+      }
+      if id == "private" {
+        let execution = new_execution_result(0, stdout, "PRIVATE_STDERR 198.51.100.1".as_bytes(), 50, false, false);
+        return Some(evaluate_invocation_outcome(&call.declaration, &execution, &cleanup));
+      }
+      let execution = new_execution_result(0, stdout, stderr_data, 50, id == "timeout", id == "oom");
+      return Some(evaluate_invocation_outcome(&call.declaration, &with_cold_start(with_app_diagnostics(execution), 10), &cleanup));
+    }
+    Err(_) => {
+      return None;
+    }
+  }
+}
+
+fn scenario(port: Int, offline_port: Int) -> Result<Int, Int>
+  intent "入口の処理結果と、実 Argus が受理した観測レコードを確かめる"
+  requires none
+  ensures none
+  effects clock, console, net.client, task.spawn, task.suspend
+{
+  let mut key_data = Bytes.new();
+  let mut i = 0;
+  while i < 32 {
+    key_data.push(i);
+    i = i + 1;
+  }
+  let key = Secret.from_bytes(key_data);
+  let mut entrance = new_entrance(2, 1, true);
+  let declaration = "{\"name\":\"echo\",\"version\":\"v1\",\"image_digest\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"entrypoints\":{\"http\":{\"enabled\":true,\"auth\":\"none\"}},\"resources\":{\"log_bytes\":262144},\"secrets\":[\"private-secret-file\"]}";
+  let register = request(&"POST /admin/functions", &declaration)?;
+  let activate = request(&"PUT /admin/functions/echo", &"v1")?;
+  if admin_http(&mut entrance, &register, &key, 120, image_exists).status() != 201 || admin_http(&mut entrance, &activate, &key, 120, image_exists).status() != 204 {
+    return Err(1);
+  }
+  let call = request(&"POST /functions/echo", &"PRIVATE_REQUEST_BODY")?;
+  let missing = request(&"POST /functions/private-url", &"")?;
+  if invocation_http(&mut entrance, &missing, &key, "miss", 120, execute).status() != 404 {
+    return Err(2);
+  }
+  let result_http = invocation_http(&mut entrance, &call, &key, "test-123", 120, execute);
+  if result_http.status() != 201 || result_http.body() != "ok".as_bytes() {
+    return Err(3);
+  }
+  if invocation_http(&mut entrance, &call, &key, "timeout", 120, execute).status() != 504 || invocation_http(&mut entrance, &call, &key, "oom", 120, execute).status() != 502 {
+    return Err(4);
+  }
+  if invocation_http(&mut entrance, &call, &key, "private", 120, execute).status() != 201 || invocation_http(&mut entrance, &call, &key, "long", 120, execute).status() != 201 {
+    return Err(5);
+  }
+  let first = take_export(&mut entrance.observation, 120000).ok_or(6)?;
+  let text = first.payload.to_string_utf8().map_err(|error| 7)?;
+  let (sent, lost) = send_export(first, &"127.0.0.1", port, 120000);
+  if !sent || lost != 0 {
+    return Err(8);
+  }
+  console.log(&text);
+
+  entrance.observation = new_observation(0);
+  let full = invocation_http(&mut entrance, &call, &key, "test-123", 121, execute);
+  if full.status() != result_http.status() || full.body() != result_http.body() || full.headers().len() != result_http.headers().len() {
+    return Err(9);
+  }
+  entrance.observation.limit = 262144;
+  let _ = invocation_http(&mut entrance, &call, &key, "test-123", 121, execute);
+  let failed = take_export(&mut entrance.observation, 121000).ok_or(10)?;
+  let (unavailable, lost_on_send) = send_export(failed, &"127.0.0.1", offline_port, 100);
+  if unavailable || lost_on_send != 3 {
+    return Err(11);
+  }
+  account_export_loss(&mut entrance.observation, lost_on_send);
+  let recovery = take_export(&mut entrance.observation, 121001).ok_or(12)?;
+  let recovery_text = recovery.payload.to_string_utf8().map_err(|error| 13)?;
+  let (recovered, recovery_loss) = send_export(recovery, &"127.0.0.1", port, 120000);
+  if !recovered || recovery_loss != 0 {
+    return Err(14);
+  }
+  console.log(&recovery_text);
+  return Ok(0);
+}
+
+fn run_case(port: Int, offline_port: Int) -> Int
+  intent "試験失敗の位置を整数で報告する"
+  requires none
+  ensures none
+  effects clock, console, net.client, task.spawn, task.suspend
+{
+  return match scenario(port, offline_port) {
+    Ok(value) => value,
+    Err(code) => code,
+  };
+}
+
+pub fn main() -> Int
+  intent "ループバックで固定版 Argus の収集口を起動する"
+  requires none
+  ensures none
+  effects clock, env, fs, net.server, task
+{
+  let path = env.get(&"SUMMON_ARGUS_TEST_DB").unwrap_or("");
+  let config = with_test_clock(with_listen(default_config(path), "127.0.0.1", 0), Atomic.new(120000));
+  match open_hub(config) {
+    Ok(hub) => {
+      match listen_on(&hub.config) {
+        Ok(listener) => {
+          let port = listener.local_port();
+          let shared = share_hub(hub);
+          match net.listen(&"127.0.0.1", 0, 1) {
+            Ok(offline) => {
+              let mut tasks = List.new();
+              tasks.push(move || run_case(port, offline.local_port()));
+              tasks.push(move || serve(&listener, &shared));
+              return task.race(tasks);
+            }
+            Err(_) => {
+              return 93;
+            }
+          }
+        }
+        Err(_) => {
+          return 91;
+        }
+      }
+    }
+    Err(_) => {
+      return 92;
+    }
+  }
+}

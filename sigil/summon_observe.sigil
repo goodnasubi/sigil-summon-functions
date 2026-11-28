@@ -1,0 +1,399 @@
+module summon_observe
+  targets server
+  trust none
+
+use argus_observe.Buffer;
+use argus_observe.Level;
+use argus_observe.Metric;
+use argus_observe.MetricKind;
+use argus_observe.buffer;
+use argus_observe.label;
+use argus_observe.log_context;
+use argus_observe.log_line;
+use argus_observe.metric;
+use summon_core.epoch_to_datetime;
+use summon_core.int_to_bytes;
+use summon_core.json_escape_str;
+
+pub struct Observation {
+  queued: Buffer,
+  bytes: Int,
+  limit: Int,
+  records: Int,
+  dropped: Float,
+  series: List<Series>,
+  last_sample_ms: Int,
+}
+
+pub struct Series {
+  name: String,
+  entry: String,
+  dimension: String,
+  sample: Metric,
+}
+
+pub struct ExportBatch {
+  payload: Bytes,
+  log_records: Int,
+}
+
+pub struct LogFields {
+  name: String,
+  version: String,
+  entry: String,
+  verdict: String,
+  reason: String,
+  id: String,
+}
+
+pub fn new_observation(limit: Int) -> Observation
+  intent "有界のログバッファとメトリクス集計を初期化する"
+  requires none
+  ensures none
+  effects none
+{
+  return Observation { queued: buffer(), bytes: 0, limit: limit, records: 0, dropped: 0.0, series: List.new(), last_sample_ms: -1 };
+}
+
+pub fn log_fields(name: String, version: String, entry: String, verdict: String, reason: String, id: String) -> LogFields
+  intent "機密を含まない観測フィールドを組み立てる"
+  requires none
+  ensures none
+  effects none
+{
+  return LogFields { name: name, version: version, entry: entry, verdict: verdict, reason: reason, id: id };
+}
+
+fn padded(out: &mut Bytes, value: Int, width: Int)
+  intent "十進数を固定桁幅で追記する"
+  requires none
+  ensures none
+  effects none
+{
+  let digits = int_to_bytes(value);
+  let mut pad = digits.byte_len();
+  while pad < width {
+    out.push(48);
+    pad = pad + 1;
+  }
+  out.extend(&digits);
+}
+
+fn timestamp(ms: Int) -> String
+  intent "Unix ミリ秒を UTC の RFC 3339 形式にする"
+  requires none
+  ensures none
+  effects none
+{
+  let date = epoch_to_datetime(ms / 1000);
+  let mut out = Bytes.new();
+  padded(&mut out, date.year, 4);
+  out.push(45);
+  padded(&mut out, date.month, 2);
+  out.push(45);
+  padded(&mut out, date.day, 2);
+  out.push(84);
+  padded(&mut out, date.hour, 2);
+  out.push(58);
+  padded(&mut out, date.minute, 2);
+  out.push(58);
+  padded(&mut out, date.second, 2);
+  out.push(46);
+  padded(&mut out, ms % 1000, 3);
+  out.push(90);
+  return out.to_string_utf8().unwrap_or("");
+}
+
+fn member(out: &mut Bytes, prefix: &String, value: &String)
+  intent "固定フィールド名とエスケープ済みの値を追記する"
+  requires none
+  ensures none
+  effects none
+{
+  out.extend(&prefix.as_bytes());
+  out.extend(&json_escape_str(&value));
+  out.push(34);
+}
+
+pub fn observe_log(observation: &mut Observation, now: Int, event: &String, fields: &LogFields, app: Bool, dropped_bytes: Int)
+  intent "Summon または関数の診断ログを Argus 形式でバッファに追加する"
+  requires none
+  ensures none
+  effects none
+{
+  if observation.bytes >= observation.limit || observation.records >= 256 || now < 0 || now > 253402300799 {
+    observation.dropped = observation.dropped + 1.0;
+    return;
+  }
+  let mut data = Bytes.new();
+  member(&mut data, &"{\"function\":\"", &fields.name);
+  member(&mut data, &",\"version\":\"", &fields.version);
+  member(&mut data, &",\"entry\":\"", &fields.entry);
+  member(&mut data, &",\"result\":\"", &fields.verdict);
+  member(&mut data, &",\"reason\":\"", &fields.reason);
+  member(&mut data, &",\"invocation_id\":\"", &fields.id);
+  if app {
+    data.extend(&",\"stream\":\"app\"".as_bytes());
+  }
+  if dropped_bytes > 0 {
+    data.extend(&",\"dropped_bytes\":".as_bytes());
+    data.extend(&int_to_bytes(dropped_bytes));
+  }
+  data.push(125);
+  let parsed = match json.parse(&data) {
+    Ok(value) => Some(value),
+    Err(_) => None,
+  };
+  let context = log_context(None, None, None, None, parsed);
+  match log_line(&timestamp(now * 1000), &"sigil-summon-functions", Level.Info, &event, &context) {
+    Ok(line) => {
+      let size = line.json_text.byte_len() + 1;
+      if size <= observation.limit - observation.bytes {
+        observation.queued.append(&line);
+        observation.bytes = observation.bytes + size;
+        observation.records = observation.records + 1;
+        return;
+      }
+    }
+    Err(_) => {}
+  }
+  observation.dropped = observation.dropped + 1.0;
+}
+
+fn record(observation: &mut Observation, name: &String, entry: &String, dimension: &String, kind: MetricKind, value: Float)
+  intent "固定ラベルの系列を更新する"
+  requires none
+  ensures none
+  effects none
+{
+  let mut i = 0;
+  while i < observation.series.len() {
+    match observation.series.get_mut(i) {
+      Some(series) => {
+        if series.name == name && series.entry == entry && series.dimension == dimension {
+          let _ = series.sample.record(value);
+          return;
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  let mut labels = List.new();
+  if entry != "" {
+    labels.push(label("entry", entry.clone()));
+  }
+  if dimension != "" {
+    if name == "summon_rejected_total" {
+      labels.push(label("reason", dimension.clone()));
+    } else {
+      labels.push(label("result", dimension.clone()));
+    }
+  }
+  match metric(&"sigil-summon-functions", &name, kind, &labels) {
+    Ok(sample) => {
+      let mut series = sample;
+      let _ = series.record(value);
+      observation.series.push(Series { name: name.clone(), entry: entry.clone(), dimension: dimension.clone(), sample: series });
+    }
+    Err(_) => {}
+  }
+}
+
+pub fn observe_rejection(observation: &mut Observation, now: Int, fields: &LogFields)
+  intent "拒否ログと固定理由別のカウンターを更新する"
+  requires none
+  ensures none
+  effects none
+{
+  observe_log(&mut observation, now, &"rejected", &fields, false, 0);
+  let mut reason = "invalid_request";
+  if fields.reason == "unauthenticated" || fields.reason == "forbidden" || fields.reason == "not_found" || fields.reason == "payload_too_large" || fields.reason == "function_limit" || fields.reason == "node_limit" {
+    reason = fields.reason.clone();
+  }
+  record(&mut observation, &"summon_rejected_total", &"", &reason, MetricKind.Counter, 1.0);
+  if fields.entry == "http" || fields.entry == "queue" || fields.entry == "schedule" {
+    record(&mut observation, &"summon_invocations_total", &fields.entry, &"rejected", MetricKind.Counter, 1.0);
+  }
+}
+
+pub fn observe_concurrency(observation: &mut Observation, active: Int)
+  intent "ノードの使用中受付枠数を記録する"
+  requires none
+  ensures none
+  effects none
+{
+  record(&mut observation, &"summon_concurrency", &"", &"", MetricKind.Gauge, to_float(active));
+}
+
+fn histogram() -> MetricKind
+  intent "起動と実行の時間分布に共通の秒境界を定義する"
+  requires none
+  ensures none
+  effects none
+{
+  let mut bounds = List.new();
+  bounds.push(0.015625);
+  bounds.push(0.0625);
+  bounds.push(0.125);
+  bounds.push(0.5);
+  bounds.push(1.0);
+  bounds.push(5.0);
+  bounds.push(30.0);
+  bounds.push(60.0);
+  return MetricKind.Histogram(bounds);
+}
+
+pub fn observe_completion(observation: &mut Observation, fields: &LogFields, duration_ms: Int, cold_start_ms: Int, logs_dropped: Int)
+  intent "結果別カウンターと観測できた時間を記録する"
+  requires none
+  ensures none
+  effects none
+{
+  if fields.entry == "http" || fields.entry == "queue" || fields.entry == "schedule" {
+    let mut verdict = "error";
+    if fields.verdict == "success" || fields.verdict == "timeout" || fields.verdict == "oom" {
+      verdict = fields.verdict.clone();
+    }
+    record(&mut observation, &"summon_invocations_total", &fields.entry, &verdict, MetricKind.Counter, 1.0);
+  }
+  if duration_ms >= 0 {
+    record(&mut observation, &"summon_invocation_seconds", &"", &"", histogram(), to_float(duration_ms) / 1000.0);
+  }
+  if logs_dropped > 0 {
+    record(&mut observation, &"summon_app_log_dropped_bytes_total", &"", &"", MetricKind.Counter, to_float(logs_dropped));
+  }
+  if cold_start_ms >= 0 {
+    record(&mut observation, &"summon_cold_start_seconds", &"", &"", histogram(), to_float(cold_start_ms) / 1000.0);
+  }
+}
+
+pub fn take_export(observation: &mut Observation, now_ms: Int) -> Option<ExportBatch>
+  intent "送信タスクへ渡せる NDJSON バッチを作る"
+  requires none
+  ensures none
+  effects none
+{
+  if now_ms <= observation.last_sample_ms || now_ms < 0 || now_ms > 253402300799999 {
+    return None;
+  }
+  observation.last_sample_ms = now_ms;
+  let mut payload = observation.queued.drain();
+  let records = observation.records;
+  observation.bytes = 0;
+  observation.records = 0;
+  let new_drops = observation.dropped;
+  record(&mut observation, &"summon_telemetry_dropped_total", &"", &"", MetricKind.Counter, new_drops);
+  observation.dropped = 0.0;
+  let ts = timestamp(now_ms);
+  let mut samples = buffer();
+  let mut i = 0;
+  while i < observation.series.len() {
+    match observation.series.get(i) {
+      Some(series) => {
+        match series.sample.snapshot(&ts) {
+          Ok(lines) => {
+            let mut j = 0;
+            while j < lines.len() {
+              match lines.get(j) {
+                Some(line) => {
+                  samples.append(&line);
+                }
+                None => {}
+              }
+              j = j + 1;
+            }
+          }
+          Err(_) => {}
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  payload.extend(&samples.drain());
+  return Some(ExportBatch { payload: payload, log_records: records });
+}
+
+pub fn account_export_loss(observation: &mut Observation, records: Int)
+  intent "送信できなかったログ数を次の累積サンプルに反映する"
+  requires none
+  ensures none
+  effects none
+{
+  if records > 0 {
+    observation.dropped = observation.dropped + to_float(records);
+  }
+}
+
+fn send_lines(connection: &mut TcpClient, batch: &ExportBatch, failed_logs: &mut Int) -> Bool
+  intent "Argus の生 TCP 収集口へ送信し、各行の受理を確認する"
+  requires none
+  ensures none
+  effects net.client, task.suspend
+{
+  let mut offset = 0;
+  let mut index = 0;
+  let mut accepted = true;
+  while offset < batch.payload.byte_len() {
+    let mut end = offset;
+    while end < batch.payload.byte_len() && batch.payload.get(end).unwrap_or(0) != 10 {
+      end = end + 1;
+    }
+    let line = batch.payload.slice(offset, end + 1).unwrap_or(Bytes.new());
+    if connection.write_all(&line).is_err() {
+      return false;
+    }
+    let mut reply = Bytes.new();
+    while reply.byte_len() < 256 && reply.get(reply.byte_len() - 1).unwrap_or(0) != 10 {
+      match connection.read(1) {
+        Ok(bytes) => {
+          if bytes.byte_len() == 0 {
+            return false;
+          }
+          reply.extend(&bytes);
+        }
+        Err(_) => {
+          return false;
+        }
+      }
+    }
+    if reply.get(reply.byte_len() - 1).unwrap_or(0) != 10 {
+      return false;
+    }
+    if reply == "OK\n".as_bytes() {
+      if index < batch.log_records {
+        failed_logs = failed_logs - 1;
+      }
+    } else {
+      accepted = false;
+    }
+    index = index + 1;
+    offset = end + 1;
+  }
+  return accepted;
+}
+
+pub fn send_export(batch: ExportBatch, host: &String, port: Int, timeout_ms: Int) -> (Bool, Int)
+  intent "送信タスクで期限付きの取り込みを行い、未確認のログ数を返す"
+  requires none
+  ensures none
+  effects clock, net.client, task.spawn, task.suspend
+{
+  if port < 1 || port > 65535 || timeout_ms < 1 {
+    return (false, batch.log_records);
+  }
+  let mut failed_logs = batch.log_records;
+  let reply = task.timeout(timeout_ms, || {
+    match net.connect(&host, port) {
+      Ok(connection) => {
+        let mut stream = connection;
+        return send_lines(&mut stream, &batch, &mut failed_logs);
+      }
+      Err(_) => {
+        return false;
+      }
+    }
+  });
+  return (reply.unwrap_or(false), failed_logs);
+}
