@@ -1675,9 +1675,6 @@ fn apply_cron_token(bytes: &Bytes, mask: Int, tok_start: Int, tok_end: Int, min_
     cur_mask = mask_set_bit(cur_mask, norm_val);
     val_idx = val_idx + step;
   }
-  if cur_mask == mask {
-    return None;
-  }
   return Some(cur_mask);
 }
 

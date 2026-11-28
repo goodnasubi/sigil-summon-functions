@@ -659,6 +659,12 @@ fn test_cron_and_next_run() -> Int
   if !validate_cron_syntax(&"0 0 * * 7/1") {
     return 433;
   }
+  if !validate_cron_syntax(&"0 0 * * 0,7") {
+    return 437;
+  }
+  if !validate_cron_syntax(&"0,15,30,45,*/15 * * * *") {
+    return 438;
+  }
   // 不正な構文の拒否
   if validate_cron_syntax(&"* * * *") {
     return 404;
@@ -850,6 +856,25 @@ fn test_cron_and_next_run() -> Int
     }
     Err(_) => {
       return 436;
+    }
+  }
+
+  // 時計差し替え試験 11: 重複指定を含む曜日リスト試験 (0 0 * * 0,7)
+  // 基準: 2026-11-28 12:00:00 (土曜日) -> 次回: 2026-11-29 00:00:00 (日曜日、0 と 7 の重複指定で一致)
+  let dow_dup_base_dt = datetime_new(2026, 11, 28, 12, 0, 0, 6);
+  let dow_dup_base_epoch = datetime_to_epoch(&dow_dup_base_dt);
+  match calc_next_cron(&"0 0 * * 0,7", dow_dup_base_epoch) {
+    Ok(next_epoch) => {
+      let next_dt = epoch_to_datetime(next_epoch);
+      if datetime_year(&next_dt) != 2026 || datetime_month(&next_dt) != 11 || datetime_day(&next_dt) != 29 || datetime_hour(&next_dt) != 0 || datetime_minute(&next_dt) != 0 {
+        return 439;
+      }
+      if datetime_dow(&next_dt) != 0 {
+        return 440;
+      }
+    }
+    Err(_) => {
+      return 441;
     }
   }
 
