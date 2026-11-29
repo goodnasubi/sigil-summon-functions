@@ -1,0 +1,69 @@
+{
+  "metadata": {
+    "benchmark_type": "auxiliary_microbenchmark_process_pipe",
+    "measurement_scope": "Host process spawn and stdio pipe transfer baseline. Excludes full Summon E2E path (OCI container create/start/delete, cgroup limits, herald queue, and Argus telemetry observe pipeline).",
+    "equipment": {
+      "cpu": "AMD EPYC 9D64 88-Core Processor (4 vCPUs allocated)",
+      "os": "Linux 7.0.0-44-generic x86_64",
+      "python": "3.12.3"
+    },
+    "fixed_shas": {
+      "sigil_summon_functions": "81ade1a0d0b483a8cb3cb109fd1f0eb5d08f9433",
+      "sigil": "d7ac5a98e76057e943217a30375a18b1468c2496",
+      "sigil_herald_queue": "c02dd0db5c52d3f5fe455d975c9c11d824b4de42",
+      "sigil_argus_observe": "113aeed4932d841d752d752e77dc767ed6b4c886",
+      "sigix": "430b484b4f8d35f313a857974f7d1d63ad06cad3",
+      "sigil_container": "6d42183935ffce211e2841da4c175ff58abee8d0",
+      "sigil_db": "9483e36f08c35bfc62b3beeb008a531887506037"
+    },
+    "measured_at_utc": "2026-11-29T02:41:32Z",
+    "measurement_interval": "monotonic_ns per host process lifecycle"
+  },
+  "concurrency": 4,
+  "results": [
+    {
+      "concurrency": 4,
+      "payload_bytes": 64,
+      "samples": 60,
+      "wall_time_seconds": 0.1021,
+      "throughput_rps": 587.43,
+      "cold_start_ms": {
+        "p50": 2.331,
+        "p95": 7.249,
+        "min": 0.514,
+        "max": 39.88,
+        "avg": 4.329
+      },
+      "invocation_latency_ms": {
+        "p50": 4.4,
+        "p95": 40.187,
+        "min": 1.706,
+        "max": 41.22,
+        "avg": 6.62
+      },
+      "workload": "min_64b"
+    },
+    {
+      "concurrency": 4,
+      "payload_bytes": 1024,
+      "samples": 60,
+      "wall_time_seconds": 0.1063,
+      "throughput_rps": 564.27,
+      "cold_start_ms": {
+        "p50": 2.69,
+        "p95": 10.307,
+        "min": 0.558,
+        "max": 30.276,
+        "avg": 4.166
+      },
+      "invocation_latency_ms": {
+        "p50": 4.597,
+        "p95": 28.525,
+        "min": 1.71,
+        "max": 33.768,
+        "avg": 6.807
+      },
+      "workload": "typical_1kib"
+    }
+  ]
+}
