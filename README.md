@@ -37,15 +37,15 @@ HTTP、キュー、定時起動と管理 API は、`Entrance.observation` に構
 ADR 0069 決定 7 の段 5 に従い、代表的関数（最小 64B、標準 1KiB）および限界付近入力（非同期 512KiB、同期 1MiB）におけるコールドスタート時間・並行数別所要時間・スループットの実測を実施した。
 
 - **最悪時メモリ見積もり**:
-  - 決定 3 の既定値（並行 16、メモリ 128MiB、tmpfs 64MiB、ログ 64KiB）におけるノード最悪消費量は $16 \times (128\text{MiB} + 64\text{MiB} + 64\text{KiB}) = 3,061,514,240 \text{ B} \approx 2.851 \text{ GiB}$。
-  - 運用者最大値（並行 16、メモリ 512MiB、tmpfs 256MiB、ログ 256KiB）では $16 \times (512\text{MiB} + 256\text{MiB} + 256\text{KiB}) = 12,244,951,040 \text{ B} \approx 11.404 \text{ GiB}$。
-  - `sigil/summon_core.sigil` に最悪時メモリ計算関数 `calc_worst_case_node_memory` を配備し、起動時・登録時に検証。
+  - 決定 3 の既定値（並行 16、メモリ 128MiB、tmpfs 64MiB、ログ 64KiB）におけるノード最悪消費量は $16 \times (134,217,728 + 67,108,864 + 65,536) = 3,222,274,048 \text{ B} \approx 3.001 \text{ GiB}$。
+  - 運用者最大値（並行 16、メモリ 512MiB、tmpfs 256MiB、ログ 256KiB）では $16 \times (536,870,912 + 268,435,456 + 262,144) = 12,889,096,192 \text{ B} \approx 12.004 \text{ GiB}$。
+  - `sigil/summon_core.sigil` に最悪時メモリ計算関数 `calc_worst_case_node_memory` 等を配備。※現状の実装では Summon 起動時・登録時にノード物理容量との比較・自動拒絶は行われないため（個々の資源上限検査のみ）、運用者が事前に手動でノード容量を確認して配備判断を行う必要がある。
 - **並行数飽和時の即時拒絶**:
   - キュー滞留を避けるため、関数並行数上限（既定 4）超過時は 429、ノード並行数上限（既定 16）超過時は 503 で即座に拒絶。
 - **運用手順**:
   - 障害・誤検知時の切り戻し（Rollback: `PUT /admin/functions/<名前>` で旧版指定）、緊急停止（Stop: `DELETE /admin/functions/<名前>` で 404 遮断）、herald DLQ からのジョブ再投入手順を規定。
 - **ADR 0020 G2 実装完了記録**:
-  - 宣言 JSON の変異ファジング試験（`test_fuzzing_broken_inputs`）、DoS 上限強制、最悪メモリ整合性を確認し `docs/records/g2-stage5.md` に記録。
+  - 宣言 JSON の変異ファジング試験（`test_fuzzing_broken_inputs`）、DoS 上限強制、最悪メモリ算定整合性を確認し `docs/records/g2-stage5.md` に記録。
 
 詳細な諸元・実測テーブル・運用手順は [`docs/stage5-deploy.md`](docs/stage5-deploy.md) を参照。
 

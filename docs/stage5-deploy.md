@@ -81,7 +81,11 @@ $$\text{WorstCaseNodeMemory} = \text{node\_max\_concurrency} \times (\text{memor
    - ログ: 32 KiB (32,768 B)
    - **最悪時ノード合計**: $4 \times 100,696,064 = 402,784,256 \text{ B} \approx 0.375 \text{ GiB}$
 
-`sigil/summon_core.sigil` に実装された `calc_worst_case_node_memory`、`default_worst_case_node_memory`、`max_worst_case_node_memory` により、Summon 起動時および関数登録時に上記のメモリ上限整合性が自動検証される。
+> [!IMPORTANT]
+> **ノード容量とメモリ整合性の検証に関する現状の実装と運用前提**:
+> - `sigil/summon_core.sigil` には最悪時メモリ使用量を算出するための計算関数（`calc_worst_case_node_memory`、`default_worst_case_node_memory`、`max_worst_case_node_memory`）が配備されている。
+> - **起動時・登録時の自動検証・拒絶は行われない**: 現状の実装では、Summon 起動時（`new_entrance` は並行数管理を初期化するのみ）および関数登録時（個々の関数の資源上限が運用者最大値以下かを検査するのみ）において、ホストノードの物理メモリ容量と最悪時メモリ使用量を比較・検証する仕組みは存在せず、ノード容量を超える設定であっても起動時や登録時の自動拒絶は行われない。
+> - **運用者の手動確認要件**: 運用者は「ノード容量超過が自動検証される」ことを前提に配備判断を行ってはならない。配備前およびプロファイル変更時には、配備先ノードの物理メモリ容量に対し、上記計算式または計算関数を用いて算出した最悪時メモリ消費量（既定値で約 3.001 GiB、運用者最大で約 12.004 GiB）がノード容量内に収まっていることを手動で必ず確認・検証しなければならない。
 
 ---
 
@@ -194,3 +198,5 @@ herald-cli queue stats --queue "summon.order-processor"
    - herald-queue には実行中リースの延長 API が存在しないため、関数の実行時間上限（最大 300 秒）は herald-queue のリース期間内に収める必要がある。
 4. **少なくとも1回の配送 (At-Least-Once) と冪等性**:
    - キューおよび定時実行は障害復旧時に重複実行される可能性があるため、関数処理は必ず冪等に設計しなければならない。
+5. **ノード物理メモリ容量の自動検証の非提供**:
+   - `calc_worst_case_node_memory` 等の算定関数は提供されるものの、ランタイムおよび入口（`new_entrance` や登録 API）によるノード物理メモリ容量との自動比較・起動拒絶は行われない。ノード容量に見合った並行数・メモリ上限のサイジングは運用者が手動で確認・担保する必要がある。
