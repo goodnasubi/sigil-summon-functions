@@ -102,7 +102,9 @@ run_entry stage5_deploy_test "Stage 5 deployment conditions, worst-case memory a
 
 # Stage 5 計測スクリプトの実行と記録確認
 if [[ -f "$repo_root/tests/bench_stage5.py" ]]; then
-  python3 "$repo_root/tests/bench_stage5.py"
+  bench_scratch="$scratch/measurements"
+  mkdir -p "$bench_scratch"
+  python3 "$repo_root/tests/bench_stage5.py" --output-dir "$bench_scratch" --verify
 fi
 
 # 実ランタイム (runc / crun) の E2E 統合試験

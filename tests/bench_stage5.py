@@ -13,9 +13,11 @@ herald queue, and Argus observe pipeline).
 Outputs measurement records to docs/measurements/.
 """
 
+import argparse
 import base64
 import json
 import os
+import platform
 import subprocess
 import sys
 import tempfile
@@ -23,34 +25,52 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-OUTPUT_DIR = os.path.join(REPO_ROOT, "docs", "measurements")
-os.makedirs(OUTPUT_DIR, exist_ok=True)
 
-# Hardware and version metadata
-METADATA = {
-    "benchmark_type": "auxiliary_microbenchmark_process_pipe",
-    "measurement_scope": (
-        "Host process spawn and stdio pipe transfer baseline. Excludes full Summon "
-        "E2E path (OCI container create/start/delete, cgroup limits, herald queue, "
-        "and Argus telemetry observe pipeline)."
-    ),
-    "equipment": {
-        "cpu": "AMD EPYC 9D64 88-Core Processor (4 vCPUs allocated)",
-        "os": "Linux 7.0.0-44-generic x86_64",
-        "python": sys.version.split()[0],
-    },
-    "fixed_shas": {
-        "sigil_summon_functions": "81ade1a0d0b483a8cb3cb109fd1f0eb5d08f9433",
-        "sigil": "d7ac5a98e76057e943217a30375a18b1468c2496",
-        "sigil_herald_queue": "c02dd0db5c52d3f5fe455d975c9c11d824b4de42",
-        "sigil_argus_observe": "113aeed4932d841d752d752e77dc767ed6b4c886",
-        "sigix": "430b484b4f8d35f313a857974f7d1d63ad06cad3",
-        "sigil_container": "6d42183935ffce211e2841da4c175ff58abee8d0",
-        "sigil_db": "9483e36f08c35bfc62b3beeb008a531887506037",
-    },
-    "measured_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-    "measurement_interval": "monotonic_ns per host process lifecycle",
+FIXED_EQUIPMENT = {
+    "cpu": "AMD EPYC 9D64 88-Core Processor (4 vCPUs allocated)",
+    "os": "Linux 7.0.0-44-generic x86_64",
+    "python": sys.version.split()[0],
 }
+
+def detect_equipment() -> dict:
+    cpu = "Unknown CPU"
+    try:
+        with open("/proc/cpuinfo", "r", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("model name"):
+                    cpu = line.split(":", 1)[1].strip()
+                    break
+    except Exception:
+        cpu = platform.processor() or "Unknown CPU"
+
+    os_info = f"{platform.system()} {platform.release()} {platform.machine()}"
+    return {
+        "cpu": cpu,
+        "os": os_info,
+        "python": sys.version.split()[0],
+    }
+
+def build_metadata(equipment: dict) -> dict:
+    return {
+        "benchmark_type": "auxiliary_microbenchmark_process_pipe",
+        "measurement_scope": (
+            "Host process spawn and stdio pipe transfer baseline. Excludes full Summon "
+            "E2E path (OCI container create/start/delete, cgroup limits, herald queue, "
+            "and Argus telemetry observe pipeline)."
+        ),
+        "equipment": equipment,
+        "fixed_shas": {
+            "sigil_summon_functions": "81ade1a0d0b483a8cb3cb109fd1f0eb5d08f9433",
+            "sigil": "d7ac5a98e76057e943217a30375a18b1468c2496",
+            "sigil_herald_queue": "c02dd0db5c52d3f5fe455d975c9c11d824b4de42",
+            "sigil_argus_observe": "113aeed4932d841d752d752e77dc767ed6b4c886",
+            "sigix": "430b484b4f8d35f313a857974f7d1d63ad06cad3",
+            "sigil_container": "6d42183935ffce211e2841da4c175ff58abee8d0",
+            "sigil_db": "9483e36f08c35bfc62b3beeb008a531887506037",
+        },
+        "measured_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "measurement_interval": "monotonic_ns per host process lifecycle",
+    }
 
 def compile_test_runner(work_dir: str) -> str:
     c_source = os.path.join(work_dir, "runner.c")
@@ -96,27 +116,31 @@ def run_single_invocation(bin_path: str, payload_bytes: bytes) -> tuple[float, f
         "payload": b64_payload,
     }).encode("utf-8")
 
-    t0 = time.monotonic_ns()
-    proc = subprocess.Popen(
-        [bin_path],
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-    )
-    t1 = time.monotonic_ns()
-    cold_start_ms = (t1 - t0) / 1_000_000.0
+    try:
+        t0 = time.monotonic_ns()
+        proc = subprocess.Popen(
+            [bin_path],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        t1 = time.monotonic_ns()
+        cold_start_ms = (t1 - t0) / 1_000_000.0
 
-    stdout_data, stderr_data = proc.communicate(input=envelope)
-    t2 = time.monotonic_ns()
-    total_duration_ms = (t2 - t0) / 1_000_000.0
+        stdout_data, stderr_data = proc.communicate(input=envelope)
+        t2 = time.monotonic_ns()
+        total_duration_ms = (t2 - t0) / 1_000_000.0
 
-    success = (proc.returncode == 0 and b'"status_code":200' in stdout_data)
-    return cold_start_ms, total_duration_ms, success
+        success = (proc.returncode == 0 and b'"status_code":200' in stdout_data)
+        return cold_start_ms, total_duration_ms, success
+    except Exception:
+        return 0.0, 0.0, False
 
 def benchmark_concurrency(bin_path: str, payload_size: int, concurrency: int, samples: int = 50):
     payload = b"x" * payload_size
     cold_starts = []
     durations = []
+    failed_samples = 0
 
     # Warmup
     for _ in range(5):
@@ -130,6 +154,8 @@ def benchmark_concurrency(bin_path: str, payload_size: int, concurrency: int, sa
             if ok:
                 cold_starts.append(cs)
                 durations.append(dur)
+            else:
+                failed_samples += 1
     end_wall = time.monotonic_ns()
 
     wall_s = (end_wall - start_wall) / 1_000_000_000.0
@@ -142,6 +168,9 @@ def benchmark_concurrency(bin_path: str, payload_size: int, concurrency: int, sa
         "concurrency": concurrency,
         "payload_bytes": payload_size,
         "samples": len(durations),
+        "total_samples": samples,
+        "successful_samples": len(durations),
+        "failed_samples": failed_samples,
         "wall_time_seconds": round(wall_s, 4),
         "throughput_rps": round(throughput, 2),
         "cold_start_ms": {
@@ -215,7 +244,50 @@ def calculate_memory_worst_cases():
     return cases
 
 def main():
+    parser = argparse.ArgumentParser(
+        description="Stage 5 Auxiliary Microbenchmark: Process Spawn & Pipe I/O Baseline."
+    )
+    dest_group = parser.add_mutually_exclusive_group()
+    dest_group.add_argument(
+        "--output-dir",
+        "-o",
+        type=str,
+        help="Output directory to save measurement records (e.g., $scratch/measurements).",
+    )
+    dest_group.add_argument(
+        "--update-committed-records",
+        action="store_true",
+        help="Explicitly update committed measurement records in docs/measurements/.",
+    )
+    parser.add_argument(
+        "--verify",
+        "--fail-on-error",
+        action="store_true",
+        dest="fail_on_error",
+        help="Verify feasibility: fail with non-zero exit code if any invocation fails.",
+    )
+    args = parser.parse_args()
+
+    if args.update_committed_records:
+        output_dir = os.path.join(REPO_ROOT, "docs", "measurements")
+        equipment = FIXED_EQUIPMENT
+    elif args.output_dir:
+        output_dir = os.path.abspath(args.output_dir)
+        equipment = detect_equipment()
+    else:
+        parser.error("Output destination must be specified: use --output-dir <DIR> or --update-committed-records")
+
+    os.makedirs(output_dir, exist_ok=True)
+    metadata = build_metadata(equipment)
+
     print("=== Stage 5: Benchmarking Representative & Near-Limit Workloads ===")
+    print(f"Output directory: {output_dir}")
+    print(f"Equipment: {equipment['cpu']} | {equipment['os']}")
+    print(f"Fail on error (verification mode): {args.fail_on_error}")
+
+    total_failures = 0
+    total_successes = 0
+
     with tempfile.TemporaryDirectory() as tmp_dir:
         bin_path = compile_test_runner(tmp_dir)
         print(f"Compiled test runner: {bin_path}")
@@ -233,14 +305,17 @@ def main():
                 res = benchmark_concurrency(bin_path, size, concurrency=c, samples=60)
                 res["workload"] = name
                 bench_results.append(res)
-                print(f"c={c:2d} | {name:12s} | p50={res['invocation_latency_ms']['p50']:5.2f}ms | p95={res['invocation_latency_ms']['p95']:5.2f}ms | {res['throughput_rps']:7.1f} rps")
+                total_failures += res["failed_samples"]
+                total_successes += res["successful_samples"]
+                status_fail = f" | failures={res['failed_samples']}" if res["failed_samples"] > 0 else ""
+                print(f"c={c:2d} | {name:12s} | p50={res['invocation_latency_ms']['p50']:5.2f}ms | p95={res['invocation_latency_ms']['p95']:5.2f}ms | {res['throughput_rps']:7.1f} rps{status_fail}")
 
             record = {
-                "metadata": METADATA,
+                "metadata": metadata,
                 "concurrency": c,
                 "results": bench_results,
             }
-            out_file = os.path.join(OUTPUT_DIR, f"stage5-representative-c{c}.json")
+            out_file = os.path.join(output_dir, f"stage5-representative-c{c}.json")
             with open(out_file, "w", encoding="utf-8") as f:
                 json.dump(record, f, indent=2)
             print(f"Saved: {out_file}")
@@ -260,24 +335,38 @@ def main():
             res = benchmark_concurrency(bin_path, size, concurrency=c, samples=40)
             res["workload"] = name
             limits_results.append(res)
-            print(f"limit | c={c:2d} | {name:18s} | p50={res['invocation_latency_ms']['p50']:6.2f}ms | p95={res['invocation_latency_ms']['p95']:6.2f}ms | {res['throughput_rps']:6.1f} rps")
+            total_failures += res["failed_samples"]
+            total_successes += res["successful_samples"]
+            status_fail = f" | failures={res['failed_samples']}" if res["failed_samples"] > 0 else ""
+            print(f"limit | c={c:2d} | {name:18s} | p50={res['invocation_latency_ms']['p50']:6.2f}ms | p95={res['invocation_latency_ms']['p95']:6.2f}ms | {res['throughput_rps']:6.1f} rps{status_fail}")
 
         limits_record = {
-            "metadata": METADATA,
+            "metadata": metadata,
             "results": limits_results,
         }
-        limits_file = os.path.join(OUTPUT_DIR, "stage5-limits.json")
+        limits_file = os.path.join(output_dir, "stage5-limits.json")
         with open(limits_file, "w", encoding="utf-8") as f:
             json.dump(limits_record, f, indent=2)
         print(f"Saved: {limits_file}")
 
         # 3. Worst-case memory calculations
         mem_cases = calculate_memory_worst_cases()
-        mem_file = os.path.join(OUTPUT_DIR, "stage5-memory.jsonl")
+        mem_file = os.path.join(output_dir, "stage5-memory.jsonl")
         with open(mem_file, "w", encoding="utf-8") as f:
             for case in mem_cases:
                 f.write(json.dumps(case) + "\n")
         print(f"Saved: {mem_file}")
+
+        print(f"\nStage 5 Benchmark Summary: total_successes={total_successes}, total_failures={total_failures}")
+
+        if total_failures > 0:
+            print(f"\n[ERROR] Benchmark encountered {total_failures} invocation failure(s).", file=sys.stderr)
+            if args.fail_on_error or total_successes == 0:
+                print("Verification failed: non-zero exit due to invocation failure(s).", file=sys.stderr)
+                sys.exit(1)
+        elif total_successes == 0:
+            print("[ERROR] Benchmark completed with 0 successful invocations.", file=sys.stderr)
+            sys.exit(1)
 
         print("Stage 5 Benchmark Completed Successfully.")
 
