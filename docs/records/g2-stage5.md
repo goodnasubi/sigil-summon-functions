@@ -24,9 +24,11 @@
 ### 2.2 決定 2: 変異ファジング試験
 - **判定**: **適合 (Pass)**
 - **実施内容**:
-  - `sigil/stage5_deploy_test.sigil` において、外部から供給される登録宣言 JSON を対象とした変異ファジング試験 `test_fuzzing_broken_inputs` を実装。
-  - 決定論的擬似乱数生成器（Park-Miller LCG、固定シード `20261129`）を用いて、宣言 JSON の任意の切り詰め・バイト置換・値の破損を 100 回反復生成。
-  - 破損入力に対してパニックやスタック枯渇、無限ループを起こすことなく、安全に構文解析エラー（`Err`）として処理されることを、SIR 評価器（evaluator）およびネイティブバイナリ双方で検証完了。
+  - `sigil/stage5_deploy_test.sigil` において、外部から供給される登録宣言 JSON を対象とした変異ファジング試験を実装。
+  - 決定論的擬似乱数生成器（Park-Miller LCG、固定シード `20261129`）を用いて、以下の2系統のファジング試験を実施:
+    1. **確実に不正な破損入力の拒絶試験 (`test_fuzzing_broken_inputs`)**: 宣言 JSON の切り詰め（末尾欠落）および構文破損入力を 100 反復生成し、パーサーが誤って `Ok` を返さず確実に `Err` で拒絶することを明示的にアサーション検証。
+    2. **有効になり得る変異入力の安全性試験 (`test_fuzzing_arbitrary_mutations`)**: 全長を維持した任意のバイト変異入力を 100 反復生成し、パニック・スタック枯渇・無限ループを起こすことなく安全に `Ok` または `Err` を返すことを検証。
+  - 上記の安全なエラー処理と非クラッシュ性を、SIR 評価器（evaluator）およびネイティブバイナリ双方で検証完了。
 
 ### 2.3 決定 3: 公開前のセキュリティレビュー
 - **判定**: **適合 (Pass)**
@@ -51,8 +53,8 @@
     - 無制限のキュー滞留を防止するため、関数並行数上限（既定 4）超過時は即座に `429 Too Many Requests`、ノード並行数上限（既定 16）超過時は即座に `503 Service Unavailable` を返す。`test_concurrency_saturation_behavior` で検証完了。
   - **最悪メモリ使用量の算定**:
     - $\text{WorstCaseNodeMemory} = \text{node\_max\_concurrency} \times (\text{memory\_limit} + \text{tmp\_bytes\_limit} + \text{log\_bytes\_limit})$
-    - 既定値プロファイル: $16 \times (134,217,728 + 67,108,864 + 65,536) = 3,061,514,240 \text{ B} \approx 2.851 \text{ GiB}$
-    - 運用者最大プロファイル: $16 \times (536,870,912 + 268,435,456 + 262,144) = 12,244,951,040 \text{ B} \approx 11.404 \text{ GiB}$
+    - 既定値プロファイル: $16 \times (134,217,728 + 67,108,864 + 65,536) = 3,222,274,048 \text{ B} \approx 3.001 \text{ GiB}$
+    - 運用者最大プロファイル: $16 \times (536,870,912 + 268,435,456 + 262,144) = 12,889,096,192 \text{ B} \approx 12.004 \text{ GiB}$
     - `sigil/summon_core.sigil` に計算関数を配備し、`test_decision3_limits_and_worst_case_memory` で値の一致を検証。
 
 ---

@@ -1,5 +1,7 @@
 {
   "metadata": {
+    "benchmark_type": "auxiliary_microbenchmark_process_pipe",
+    "measurement_scope": "Host process spawn and stdio pipe transfer baseline. Excludes full Summon E2E path (OCI container create/start/delete, cgroup limits, herald queue, and Argus telemetry observe pipeline).",
     "equipment": {
       "cpu": "AMD EPYC 9D64 88-Core Processor (4 vCPUs allocated)",
       "os": "Linux 7.0.0-44-generic x86_64",
@@ -14,8 +16,8 @@
       "sigil_container": "6d42183935ffce211e2841da4c175ff58abee8d0",
       "sigil_db": "9483e36f08c35bfc62b3beeb008a531887506037"
     },
-    "measured_at_utc": "2026-11-29T01:27:34Z",
-    "measurement_interval": "monotonic_ns per invocation lifecycle"
+    "measured_at_utc": "2026-11-29T02:41:32Z",
+    "measurement_interval": "monotonic_ns per host process lifecycle"
   },
   "concurrency": 1,
   "results": [
@@ -23,21 +25,21 @@
       "concurrency": 1,
       "payload_bytes": 64,
       "samples": 60,
-      "wall_time_seconds": 0.1158,
-      "throughput_rps": 518.35,
+      "wall_time_seconds": 0.133,
+      "throughput_rps": 451.1,
       "cold_start_ms": {
-        "p50": 0.642,
-        "p95": 0.824,
-        "min": 0.546,
-        "max": 1.579,
-        "avg": 0.677
+        "p50": 0.656,
+        "p95": 1.48,
+        "min": 0.509,
+        "max": 2.509,
+        "avg": 0.795
       },
       "invocation_latency_ms": {
-        "p50": 1.803,
-        "p95": 1.994,
-        "min": 1.653,
-        "max": 2.664,
-        "avg": 1.838
+        "p50": 1.937,
+        "p95": 2.985,
+        "min": 1.632,
+        "max": 6.681,
+        "avg": 2.121
       },
       "workload": "min_64b"
     },
@@ -45,21 +47,21 @@
       "concurrency": 1,
       "payload_bytes": 1024,
       "samples": 60,
-      "wall_time_seconds": 0.1211,
-      "throughput_rps": 495.53,
+      "wall_time_seconds": 0.1126,
+      "throughput_rps": 532.84,
       "cold_start_ms": {
-        "p50": 0.63,
-        "p95": 0.81,
+        "p50": 0.601,
+        "p95": 0.739,
         "min": 0.54,
-        "max": 1.473,
-        "avg": 0.67
+        "max": 1.532,
+        "avg": 0.625
       },
       "invocation_latency_ms": {
-        "p50": 1.86,
-        "p95": 2.258,
-        "min": 1.632,
-        "max": 3.615,
-        "avg": 1.916
+        "p50": 1.744,
+        "p95": 1.897,
+        "min": 1.628,
+        "max": 2.562,
+        "avg": 1.776
       },
       "workload": "typical_1kib"
     }

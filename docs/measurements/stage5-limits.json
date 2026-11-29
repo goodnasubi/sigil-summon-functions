@@ -1,5 +1,7 @@
 {
   "metadata": {
+    "benchmark_type": "auxiliary_microbenchmark_process_pipe",
+    "measurement_scope": "Host process spawn and stdio pipe transfer baseline. Excludes full Summon E2E path (OCI container create/start/delete, cgroup limits, herald queue, and Argus telemetry observe pipeline).",
     "equipment": {
       "cpu": "AMD EPYC 9D64 88-Core Processor (4 vCPUs allocated)",
       "os": "Linux 7.0.0-44-generic x86_64",
@@ -14,29 +16,29 @@
       "sigil_container": "6d42183935ffce211e2841da4c175ff58abee8d0",
       "sigil_db": "9483e36f08c35bfc62b3beeb008a531887506037"
     },
-    "measured_at_utc": "2026-11-29T01:27:34Z",
-    "measurement_interval": "monotonic_ns per invocation lifecycle"
+    "measured_at_utc": "2026-11-29T02:41:32Z",
+    "measurement_interval": "monotonic_ns per host process lifecycle"
   },
   "results": [
     {
       "concurrency": 4,
       "payload_bytes": 524288,
       "samples": 40,
-      "wall_time_seconds": 0.5687,
-      "throughput_rps": 70.33,
+      "wall_time_seconds": 0.5768,
+      "throughput_rps": 69.35,
       "cold_start_ms": {
-        "p50": 7.832,
-        "p95": 23.965,
-        "min": 1.362,
-        "max": 29.881,
-        "avg": 8.75
+        "p50": 5.589,
+        "p95": 17.415,
+        "min": 1.429,
+        "max": 22.143,
+        "avg": 7.066
       },
       "invocation_latency_ms": {
-        "p50": 41.008,
-        "p95": 74.102,
-        "min": 8.422,
-        "max": 93.734,
-        "avg": 44.408
+        "p50": 48.725,
+        "p95": 64.53,
+        "min": 22.582,
+        "max": 70.49,
+        "avg": 48.279
       },
       "workload": "async_limit_512kib"
     },
@@ -44,21 +46,21 @@
       "concurrency": 16,
       "payload_bytes": 524288,
       "samples": 40,
-      "wall_time_seconds": 0.7987,
-      "throughput_rps": 50.08,
+      "wall_time_seconds": 0.7588,
+      "throughput_rps": 52.72,
       "cold_start_ms": {
-        "p50": 27.321,
-        "p95": 75.614,
-        "min": 3.382,
-        "max": 101.237,
-        "avg": 32.557
+        "p50": 19.221,
+        "p95": 55.41,
+        "min": 1.142,
+        "max": 75.098,
+        "avg": 22.592
       },
       "invocation_latency_ms": {
-        "p50": 264.482,
-        "p95": 359.815,
-        "min": 90.117,
-        "max": 379.303,
-        "avg": 254.708
+        "p50": 259.743,
+        "p95": 349.13,
+        "min": 75.178,
+        "max": 359.746,
+        "avg": 254.024
       },
       "workload": "async_limit_512kib"
     },
@@ -66,21 +68,21 @@
       "concurrency": 4,
       "payload_bytes": 1048576,
       "samples": 40,
-      "wall_time_seconds": 1.1379,
-      "throughput_rps": 35.15,
+      "wall_time_seconds": 0.9868,
+      "throughput_rps": 40.53,
       "cold_start_ms": {
-        "p50": 2.58,
-        "p95": 33.509,
-        "min": 1.296,
-        "max": 35.098,
-        "avg": 7.064
+        "p50": 2.705,
+        "p95": 27.633,
+        "min": 1.046,
+        "max": 55.909,
+        "avg": 8.089
       },
       "invocation_latency_ms": {
-        "p50": 96.877,
-        "p95": 109.854,
-        "min": 16.905,
-        "max": 121.865,
-        "avg": 93.918
+        "p50": 72.518,
+        "p95": 130.755,
+        "min": 17.841,
+        "max": 141.364,
+        "avg": 77.399
       },
       "workload": "sync_limit_1mib"
     },
@@ -88,21 +90,21 @@
       "concurrency": 16,
       "payload_bytes": 1048576,
       "samples": 40,
-      "wall_time_seconds": 1.5721,
-      "throughput_rps": 25.44,
+      "wall_time_seconds": 1.4382,
+      "throughput_rps": 27.81,
       "cold_start_ms": {
-        "p50": 35.636,
-        "p95": 125.115,
-        "min": 2.98,
-        "max": 175.425,
-        "avg": 51.343
+        "p50": 39.39,
+        "p95": 129.685,
+        "min": 3.251,
+        "max": 181.087,
+        "avg": 51.076
       },
       "invocation_latency_ms": {
-        "p50": 521.318,
-        "p95": 734.542,
-        "min": 154.526,
-        "max": 865.067,
-        "avg": 499.624
+        "p50": 514.006,
+        "p95": 728.013,
+        "min": 144.936,
+        "max": 731.286,
+        "avg": 479.273
       },
       "workload": "sync_limit_1mib"
     }

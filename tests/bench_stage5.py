@@ -1,8 +1,15 @@
 #!/usr/bin/env python3
-"""Stage 5 Deployment and Measurement Benchmark Script.
+"""Stage 5 Auxiliary Microbenchmark: Process Spawn & Pipe I/O Baseline.
 
-Measures cold start latency, invocation latency per concurrency (c=1, 2, 4, 8, 16),
-and handles representative (64B, 1KiB) and near-limit (512KiB async, 1MiB sync) workloads.
+Measures host process spawn latency (cold start baseline) and stdio pipe
+transfer latency per concurrency (c=1, 2, 4, 8, 16) for representative
+(64B, 1KiB) and near-limit (512KiB async payload, 1MiB sync payload) workloads.
+
+NOTE: This is an auxiliary microbenchmark intended to quantify bare host process
+startup and stdio pipe I/O throughput. It explicitly isolates the process execution
+baseline and DOES NOT traverse the full Summon invocation pipeline (HTTP proxy /
+summon_entrance, OCI container create/start/delete, cgroup resource limits,
+herald queue, and Argus observe pipeline).
 Outputs measurement records to docs/measurements/.
 """
 
@@ -21,6 +28,12 @@ os.makedirs(OUTPUT_DIR, exist_ok=True)
 
 # Hardware and version metadata
 METADATA = {
+    "benchmark_type": "auxiliary_microbenchmark_process_pipe",
+    "measurement_scope": (
+        "Host process spawn and stdio pipe transfer baseline. Excludes full Summon "
+        "E2E path (OCI container create/start/delete, cgroup limits, herald queue, "
+        "and Argus telemetry observe pipeline)."
+    ),
     "equipment": {
         "cpu": "AMD EPYC 9D64 88-Core Processor (4 vCPUs allocated)",
         "os": "Linux 7.0.0-44-generic x86_64",
@@ -36,7 +49,7 @@ METADATA = {
         "sigil_db": "9483e36f08c35bfc62b3beeb008a531887506037",
     },
     "measured_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-    "measurement_interval": "monotonic_ns per invocation lifecycle",
+    "measurement_interval": "monotonic_ns per host process lifecycle",
 }
 
 def compile_test_runner(work_dir: str) -> str:
@@ -232,8 +245,10 @@ def main():
                 json.dump(record, f, indent=2)
             print(f"Saved: {out_file}")
 
-        # 2. Near-limit workloads (Sync 1MiB, Async 512KiB)
-        print("\n=== Benchmarking Near-Limit Workloads ===")
+        # 2. Near-limit payload transfer workloads (Sync 1MiB, Async 512KiB)
+        # NOTE: Auxiliary microbenchmark for payload pipe transfer baseline.
+        # Excludes herald queue and HTTP network stack.
+        print("\n=== Benchmarking Near-Limit Payload Transfer Workloads (Auxiliary Microbenchmark) ===")
         limits_results = []
         limit_cases = [
             ("async_limit_512kib", 512 * 1024, 4),

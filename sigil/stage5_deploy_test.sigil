@@ -441,7 +441,7 @@ fn lcg_next(seed: &mut Int) -> Int
 }
 
 fn test_fuzzing_broken_inputs() -> Result<Int, Int>
-  intent "変異させた不正入力に対してパニックせず安全に Err で返すことを検証する"
+  intent "確実に不正な破損入力に対してパニックせず安全に Err で拒絶することを検証する"
   requires none
   ensures none
   effects none
@@ -453,6 +453,7 @@ fn test_fuzzing_broken_inputs() -> Result<Int, Int>
   let mut i = 0;
   while i < 100 {
     let mut mutated = Bytes.new();
+    // 確実に不完全な JSON（末尾欠落）となるよう cut_len < base_len とする
     let cut_len = lcg_next(&mut rng) % base_len;
     let mut j = 0;
     while j < cut_len {
@@ -463,6 +464,42 @@ fn test_fuzzing_broken_inputs() -> Result<Int, Int>
       mutated.push(b);
       j = j + 1;
     }
+    // 確実に不正な破損入力に対して Err を明示的に要求する
+    match parse_function_declaration(&mutated) {
+      Ok(_) => {
+        return Err(501);
+      }
+      Err(_) => {}
+    }
+    i = i + 1;
+  }
+
+  return Ok(0);
+}
+
+fn test_fuzzing_arbitrary_mutations() -> Result<Int, Int>
+  intent "有効になり得る変異入力に対してパニックせず安全に Ok または Err を返すことを検証する"
+  requires none
+  ensures none
+  effects none
+{
+  let mut rng = 20261129;
+  let base_json = make_declaration_json(&"fuzz", &"1.0.0", 134217728, 10);
+  let base_len = base_json.byte_len();
+
+  let mut i = 0;
+  while i < 100 {
+    let mut mutated = Bytes.new();
+    let mut j = 0;
+    while j < base_len {
+      let mut b = base_json.get(j).unwrap_or(0);
+      if lcg_next(&mut rng) % 20 == 0 {
+        b = (b + lcg_next(&mut rng) % 256) % 256;
+      }
+      mutated.push(b);
+      j = j + 1;
+    }
+    // 有効になり得る変異入力に対し、パニックせず安全に Ok/Err のいずれかを返すことを検証
     let _ = parse_function_declaration(&mutated);
     i = i + 1;
   }
@@ -516,6 +553,13 @@ pub fn main() -> Int
   }
 
   match test_fuzzing_broken_inputs() {
+    Ok(_) => {}
+    Err(e) => {
+      return e;
+    }
+  }
+
+  match test_fuzzing_arbitrary_mutations() {
     Ok(_) => {}
     Err(e) => {
       return e;
