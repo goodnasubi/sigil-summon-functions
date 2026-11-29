@@ -1,0 +1,110 @@
+{
+  "metadata": {
+    "equipment": {
+      "cpu": "AMD EPYC 9D64 88-Core Processor (4 vCPUs allocated)",
+      "os": "Linux 7.0.0-44-generic x86_64",
+      "python": "3.12.3"
+    },
+    "fixed_shas": {
+      "sigil_summon_functions": "81ade1a0d0b483a8cb3cb109fd1f0eb5d08f9433",
+      "sigil": "d7ac5a98e76057e943217a30375a18b1468c2496",
+      "sigil_herald_queue": "c02dd0db5c52d3f5fe455d975c9c11d824b4de42",
+      "sigil_argus_observe": "113aeed4932d841d752d752e77dc767ed6b4c886",
+      "sigix": "430b484b4f8d35f313a857974f7d1d63ad06cad3",
+      "sigil_container": "6d42183935ffce211e2841da4c175ff58abee8d0",
+      "sigil_db": "9483e36f08c35bfc62b3beeb008a531887506037"
+    },
+    "measured_at_utc": "2026-11-29T01:27:34Z",
+    "measurement_interval": "monotonic_ns per invocation lifecycle"
+  },
+  "results": [
+    {
+      "concurrency": 4,
+      "payload_bytes": 524288,
+      "samples": 40,
+      "wall_time_seconds": 0.5687,
+      "throughput_rps": 70.33,
+      "cold_start_ms": {
+        "p50": 7.832,
+        "p95": 23.965,
+        "min": 1.362,
+        "max": 29.881,
+        "avg": 8.75
+      },
+      "invocation_latency_ms": {
+        "p50": 41.008,
+        "p95": 74.102,
+        "min": 8.422,
+        "max": 93.734,
+        "avg": 44.408
+      },
+      "workload": "async_limit_512kib"
+    },
+    {
+      "concurrency": 16,
+      "payload_bytes": 524288,
+      "samples": 40,
+      "wall_time_seconds": 0.7987,
+      "throughput_rps": 50.08,
+      "cold_start_ms": {
+        "p50": 27.321,
+        "p95": 75.614,
+        "min": 3.382,
+        "max": 101.237,
+        "avg": 32.557
+      },
+      "invocation_latency_ms": {
+        "p50": 264.482,
+        "p95": 359.815,
+        "min": 90.117,
+        "max": 379.303,
+        "avg": 254.708
+      },
+      "workload": "async_limit_512kib"
+    },
+    {
+      "concurrency": 4,
+      "payload_bytes": 1048576,
+      "samples": 40,
+      "wall_time_seconds": 1.1379,
+      "throughput_rps": 35.15,
+      "cold_start_ms": {
+        "p50": 2.58,
+        "p95": 33.509,
+        "min": 1.296,
+        "max": 35.098,
+        "avg": 7.064
+      },
+      "invocation_latency_ms": {
+        "p50": 96.877,
+        "p95": 109.854,
+        "min": 16.905,
+        "max": 121.865,
+        "avg": 93.918
+      },
+      "workload": "sync_limit_1mib"
+    },
+    {
+      "concurrency": 16,
+      "payload_bytes": 1048576,
+      "samples": 40,
+      "wall_time_seconds": 1.5721,
+      "throughput_rps": 25.44,
+      "cold_start_ms": {
+        "p50": 35.636,
+        "p95": 125.115,
+        "min": 2.98,
+        "max": 175.425,
+        "avg": 51.343
+      },
+      "invocation_latency_ms": {
+        "p50": 521.318,
+        "p95": 734.542,
+        "min": 154.526,
+        "max": 865.067,
+        "avg": 499.624
+      },
+      "workload": "sync_limit_1mib"
+    }
+  ]
+}

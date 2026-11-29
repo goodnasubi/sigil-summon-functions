@@ -307,6 +307,33 @@ pub fn default_function_concurrency_limit() -> Int
   return 4;
 }
 
+pub fn calc_worst_case_node_memory(node_limit: Int, memory_bytes: Int, tmp_bytes: Int, log_bytes: Int) -> Int
+  intent "ノード並行数に基づく最悪メモリ消費量 (バイト) を計算する (ADR 0069 決定 3)"
+  requires none
+  ensures none
+  effects none
+{
+  return node_limit * (memory_bytes + tmp_bytes + log_bytes);
+}
+
+pub fn default_worst_case_node_memory() -> Int
+  intent "既定値におけるノード最悪メモリ消費量を計算する"
+  requires none
+  ensures none
+  effects none
+{
+  return calc_worst_case_node_memory(default_node_concurrency_limit(), default_memory_bytes(), default_tmp_bytes(), default_log_bytes());
+}
+
+pub fn max_worst_case_node_memory() -> Int
+  intent "最大値におけるノード最悪メモリ消費量を計算する"
+  requires none
+  ensures none
+  effects none
+{
+  return calc_worst_case_node_memory(default_node_concurrency_limit(), max_memory_bytes(), max_tmp_bytes(), max_log_bytes());
+}
+
 // =============================================================================
 // JSON パース補助関数
 // =============================================================================

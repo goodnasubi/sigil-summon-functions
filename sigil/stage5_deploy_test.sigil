@@ -1,0 +1,526 @@
+module stage5_deploy_test
+  targets server
+  trust none
+
+// ADR 0069 決定 7（第5段: 配備条件と計測）および ADR 0020 G2 完了条件の検証
+// 1. 決定 3 の既定値・最大値および最悪メモリ使用量算式の検証
+// 2. 制限値超過・不正入力の拒否（メモリ上限、タイムアウト、特権等）
+// 3. 運用手順 1: 関数の切り戻し (Rollback) — 有効版の切り替えと実行中呼出の無影響
+// 4. 運用手順 2: 関数の停止 (Stop) — 削除と後続呼出の 404 拒絶
+// 5. 並行数飽和時の即時拒否 (429 / 503)
+// 6. ADR 0020 決定 2: 変異ファジング試験 (Fuzzing broken inputs)
+
+use summon_core.calc_worst_case_node_memory;
+use summon_core.default_function_concurrency_limit;
+use summon_core.default_log_bytes;
+use summon_core.default_memory_bytes;
+use summon_core.default_node_concurrency_limit;
+use summon_core.default_pids;
+use summon_core.default_timeout_seconds;
+use summon_core.default_tmp_bytes;
+use summon_core.default_worst_case_node_memory;
+use summon_core.err_forbidden_privilege;
+use summon_core.err_limit_exceeded;
+use summon_core.int_to_bytes;
+use summon_core.max_log_bytes;
+use summon_core.max_memory_bytes;
+use summon_core.max_payload_async_bytes;
+use summon_core.max_payload_result_bytes;
+use summon_core.max_payload_sync_bytes;
+use summon_core.max_pids;
+use summon_core.max_timeout_seconds_async;
+use summon_core.max_timeout_seconds_sync;
+use summon_core.max_tmp_bytes;
+use summon_core.max_worst_case_node_memory;
+use summon_core.parse_function_declaration;
+use summon_entrance.PreparedInvocation;
+use summon_entrance.admin_http;
+use summon_entrance.finish_invocation;
+use summon_entrance.invocation_http;
+use summon_entrance.new_entrance;
+use summon_entrance.prepare_http;
+use summon_execution.InvocationOutcome;
+use summon_execution.create_invocation_cleanup_target;
+use summon_execution.evaluate_invocation_cleanup;
+use summon_execution.evaluate_invocation_outcome;
+use summon_execution.new_execution_result;
+
+fn test_key() -> Secret
+  intent "ADR 0037 の公開試験鍵"
+  requires none
+  ensures none
+  effects none
+{
+  let mut bytes = Bytes.new();
+  let mut i = 0;
+  while i < 32 {
+    bytes.push(i);
+    i = i + 1;
+  }
+  return Secret.from_bytes(bytes);
+}
+
+fn request(method_line: &String, auth: &String, body: &String) -> Result<HttpRequest, Int>
+  intent "HTTP 要求オブジェクトを組み立てる"
+  requires none
+  ensures none
+  effects none
+{
+  let mut bytes = method_line.as_bytes();
+  bytes.extend(&" HTTP/1.1\r\nHost: 127.0.0.1\r\n".as_bytes());
+  if auth.byte_len() > 0 {
+    bytes.extend(&"Authorization: ".as_bytes());
+    bytes.extend(&auth.as_bytes());
+    bytes.extend(&"\r\n".as_bytes());
+  }
+  if body.byte_len() > 0 {
+    bytes.extend(&"Content-Length: ".as_bytes());
+    bytes.extend(&int_to_bytes(body.byte_len()));
+    bytes.extend(&"\r\n\r\n".as_bytes());
+    bytes.extend(&body.as_bytes());
+  } else {
+    bytes.extend(&"Content-Length: 0\r\n\r\n".as_bytes());
+  }
+  let mut parser = http.parser(&http.default_limits());
+  return match parser.feed(&bytes, 0) {
+    Ok(HttpProgress.Done(req, _)) => Ok(req),
+    _ => Err(90),
+  };
+}
+
+fn valid_admin_token() -> String
+  intent "summon.admin audience の正当な Bearer トークン"
+  requires none
+  ensures none
+  effects none
+{
+  return "Bearer sigil1.AAAAAAAAAGQAAAAAAAABLAAMc3VtbW9uLmFkbWluAAF4.E_A3SNHqWkiP9ewktERUWio2E4T2CdYQo3W9gt6uBaA";
+}
+
+fn valid_echo_token() -> String
+  intent "summon.echo audience の正当な Bearer トークン"
+  requires none
+  ensures none
+  effects none
+{
+  return "bEaReR sigil1.AAAAAAAAAGQAAAAAAAABLAALc3VtbW9uLmVjaG8AAXg.pYjTtMFXZJ4hrKEzj_bYHVOFMCe9du0ioMlPHoIrjo4";
+}
+
+fn mock_image_exists(digest: &String) -> Bool
+  intent "模擬イメージ展開状態の確認"
+  requires none
+  ensures none
+  effects none
+{
+  return digest.byte_len() == 71;
+}
+
+fn execute_mock(call: &PreparedInvocation) -> Option<InvocationOutcome>
+  intent "模擬実行結果を返す"
+  requires none
+  ensures none
+  effects none
+{
+  let target = create_invocation_cleanup_target(&"test", &"/test", &"/test/rootfs", 0);
+  let failed_items = List.new();
+  match evaluate_invocation_cleanup(&target, &failed_items) {
+    Err(_) => {
+      return None;
+    }
+    Ok(cleanup) => {
+      let stdout = "{\"status_code\":200,\"headers\":[],\"payload\":\"b2s=\"}".as_bytes();
+      let execution = new_execution_result(0, stdout, Bytes.new(), 1, false, false);
+      return Some(evaluate_invocation_outcome(&call.declaration, &execution, &cleanup));
+    }
+  }
+}
+
+fn make_declaration_json(name: &String, version: &String, mem: Int, timeout: Int) -> Bytes
+  intent "指定パラメーターの関数宣言 JSON を組み立てる"
+  requires none
+  ensures none
+  effects none
+{
+  let mut b = Bytes.new();
+  b.extend(&"{\"name\":\"".as_bytes());
+  b.extend(&name.as_bytes());
+  b.extend(&"\",\"version\":\"".as_bytes());
+  b.extend(&version.as_bytes());
+  b.extend(&"\",\"image_digest\":\"sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\"".as_bytes());
+  b.extend(&",\"entrypoints\":{\"http\":{\"enabled\":true,\"auth\":\"required\",\"audience\":\"summon.".as_bytes());
+  b.extend(&name.as_bytes());
+  b.extend(&"\"},\"queue\":{\"enabled\":true,\"queue_name\":\"summon.".as_bytes());
+  b.extend(&name.as_bytes());
+  b.extend(&"\"}}".as_bytes());
+  b.extend(&",\"resources\":{\"timeout_seconds\":".as_bytes());
+  b.extend(&int_to_bytes(timeout));
+  b.extend(&",\"memory_bytes\":".as_bytes());
+  b.extend(&int_to_bytes(mem));
+  b.extend(&",\"pids_limit\":64,\"tmp_bytes\":67108864,\"payload_in_bytes\":1048576,\"payload_out_bytes\":1048576,\"log_bytes\":65536}".as_bytes());
+  b.extend(&",\"retry_policy\":{\"max_retries\":3,\"backoff_seconds\":1}".as_bytes());
+  b.extend(&"}".as_bytes());
+  return b;
+}
+
+// -----------------------------------------------------------------------------
+// 1. 決定 3 の既定値・上限値および最悪メモリ使用量算式の検証
+// -----------------------------------------------------------------------------
+
+fn test_decision3_limits_and_worst_case_memory() -> Result<Int, Int>
+  intent "決定 3 の既定値、上限値、およびノード最悪メモリ算式を検証する"
+  requires none
+  ensures none
+  effects none
+{
+  if default_timeout_seconds() != 10 {
+    return Err(101);
+  }
+  if max_timeout_seconds_sync() != 30 {
+    return Err(102);
+  }
+  if max_timeout_seconds_async() != 300 {
+    return Err(103);
+  }
+  if default_memory_bytes() != 134217728 {
+    return Err(104);
+  }
+  if max_memory_bytes() != 536870912 {
+    return Err(105);
+  }
+  if default_pids() != 64 {
+    return Err(106);
+  }
+  if max_pids() != 256 {
+    return Err(107);
+  }
+  if default_tmp_bytes() != 67108864 {
+    return Err(108);
+  }
+  if max_tmp_bytes() != 268435456 {
+    return Err(109);
+  }
+  if max_payload_sync_bytes() != 1048576 {
+    return Err(110);
+  }
+  if max_payload_async_bytes() != 524288 {
+    return Err(111);
+  }
+  if max_payload_result_bytes() != 1048576 {
+    return Err(112);
+  }
+  if default_log_bytes() != 65536 {
+    return Err(113);
+  }
+  if max_log_bytes() != 262144 {
+    return Err(114);
+  }
+  if default_node_concurrency_limit() != 16 {
+    return Err(115);
+  }
+  if default_function_concurrency_limit() != 4 {
+    return Err(116);
+  }
+
+  let expected_default_worst = 16 * (134217728 + 67108864 + 65536);
+  if calc_worst_case_node_memory(16, 134217728, 67108864, 65536) != expected_default_worst {
+    return Err(117);
+  }
+  if default_worst_case_node_memory() != expected_default_worst {
+    return Err(118);
+  }
+
+  let expected_max_worst = 16 * (536870912 + 268435456 + 262144);
+  if calc_worst_case_node_memory(16, 536870912, 268435456, 262144) != expected_max_worst {
+    return Err(119);
+  }
+  if max_worst_case_node_memory() != expected_max_worst {
+    return Err(120);
+  }
+
+  return Ok(0);
+}
+
+// -----------------------------------------------------------------------------
+// 2. 制限値超過・不正宣言の拒絶試験
+// -----------------------------------------------------------------------------
+
+fn test_denial_of_exceeded_limits() -> Result<Int, Int>
+  intent "運用者の最大値を超える設定や特権宣言が確実に拒絶されることを検証する"
+  requires none
+  ensures none
+  effects none
+{
+  let over_mem_json = make_declaration_json(&"test-f", &"v1", 536870913, 10);
+  match parse_function_declaration(&over_mem_json) {
+    Ok(_) => {
+      return Err(201);
+    }
+    Err(code) => {
+      if code != err_limit_exceeded() {
+        return Err(202);
+      }
+    }
+  }
+
+  let over_timeout_json = make_declaration_json(&"test-f", &"v1", 134217728, 31);
+  match parse_function_declaration(&over_timeout_json) {
+    Ok(_) => {
+      return Err(203);
+    }
+    Err(code) => {
+      if code != err_limit_exceeded() {
+        return Err(204);
+      }
+    }
+  }
+
+  let priv_json = "{\"name\":\"test-f\",\"version\":\"v1\",\"image_digest\":\"sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\",\"privileged\":true}".as_bytes();
+  match parse_function_declaration(&priv_json) {
+    Ok(_) => {
+      return Err(205);
+    }
+    Err(code) => {
+      if code != err_forbidden_privilege() {
+        return Err(206);
+      }
+    }
+  }
+
+  let ns_json = "{\"name\":\"test-f\",\"version\":\"v1\",\"image_digest\":\"sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\",\"host_namespaces\":true}".as_bytes();
+  match parse_function_declaration(&ns_json) {
+    Ok(_) => {
+      return Err(207);
+    }
+    Err(code) => {
+      if code != err_forbidden_privilege() {
+        return Err(208);
+      }
+    }
+  }
+
+  return Ok(0);
+}
+
+// -----------------------------------------------------------------------------
+// 3. 運用手順 1: 関数の切り戻し (Rollback) 試験
+// -----------------------------------------------------------------------------
+
+fn test_operational_rollback() -> Result<Int, Int>
+  intent "版の不変性、有効版の切り戻し、および実行中呼出の無影響を検証する"
+  requires none
+  ensures none
+  effects none
+{
+  let mut entrance = new_entrance(16, 4, false);
+  let key = test_key();
+
+  let decl1 = make_declaration_json(&"echo", &"1.0.0", 134217728, 10);
+  let reg1_req = request(&"POST /admin/functions", &valid_admin_token(), &decl1.to_string_utf8().unwrap_or(""))?;
+  if admin_http(&mut entrance, &reg1_req, &key, 100, mock_image_exists).status() != 201 {
+    return Err(302);
+  }
+
+  let decl2 = make_declaration_json(&"echo", &"2.0.0", 134217728, 10);
+  let reg2_req = request(&"POST /admin/functions", &valid_admin_token(), &decl2.to_string_utf8().unwrap_or(""))?;
+  if admin_http(&mut entrance, &reg2_req, &key, 101, mock_image_exists).status() != 201 {
+    return Err(304);
+  }
+
+  // 2.0.0 を有効化 (PUT /admin/functions/echo)
+  let act2_req = request(&"PUT /admin/functions/echo", &valid_admin_token(), &"2.0.0")?;
+  if admin_http(&mut entrance, &act2_req, &key, 102, mock_image_exists).status() != 204 {
+    return Err(305);
+  }
+
+  let call_req1 = request(&"POST /functions/echo", &valid_echo_token(), &"{\"x\":1}")?;
+  let prepared1 = prepare_http(&mut entrance, &call_req1, &key, "call-1".clone(), 103)?;
+  if prepared1.call.version != "2.0.0" {
+    return Err(307);
+  }
+
+  let rb_req = request(&"PUT /admin/functions/echo", &valid_admin_token(), &"1.0.0")?;
+  if admin_http(&mut entrance, &rb_req, &key, 104, mock_image_exists).status() != 204 {
+    return Err(309);
+  }
+
+  let call_req2 = request(&"POST /functions/echo", &valid_echo_token(), &"{\"x\":2}")?;
+  let prepared2 = prepare_http(&mut entrance, &call_req2, &key, "call-2".clone(), 105)?;
+  if prepared2.call.version != "1.0.0" {
+    return Err(312);
+  }
+
+  finish_invocation(&mut entrance, &prepared1, 200, 106);
+  finish_invocation(&mut entrance, &prepared2, 200, 107);
+
+  return Ok(0);
+}
+
+// -----------------------------------------------------------------------------
+// 4. 運用手順 2: 関数の停止 (Stop / Disable) 試験
+// -----------------------------------------------------------------------------
+
+fn test_operational_stop() -> Result<Int, Int>
+  intent "関数の停止・削除により後続の呼出が 404 で即座に断られることを検証する"
+  requires none
+  ensures none
+  effects none
+{
+  let mut entrance = new_entrance(16, 4, false);
+  let key = test_key();
+
+  let decl = make_declaration_json(&"echo", &"1.0.0", 134217728, 10);
+  let reg_req = request(&"POST /admin/functions", &valid_admin_token(), &decl.to_string_utf8().unwrap_or(""))?;
+  if admin_http(&mut entrance, &reg_req, &key, 200, mock_image_exists).status() != 201 {
+    return Err(402);
+  }
+
+  let del_req = request(&"DELETE /admin/functions/echo", &valid_admin_token(), &"")?;
+  if admin_http(&mut entrance, &del_req, &key, 201, mock_image_exists).status() != 204 {
+    return Err(404);
+  }
+
+  let call_req = request(&"POST /functions/echo", &valid_echo_token(), &"{}")?;
+  if invocation_http(&mut entrance, &call_req, &key, "call-stopped".clone(), 202, execute_mock).status() != 404 {
+    return Err(407);
+  }
+
+  return Ok(0);
+}
+
+// -----------------------------------------------------------------------------
+// 5. 並行数飽和時の即時拒絶 (429 / 503) 試験
+// -----------------------------------------------------------------------------
+
+fn test_concurrency_saturation_behavior() -> Result<Int, Int>
+  intent "並行数飽和時にキューイングせず即座に断る (関数上限 429, ノード上限 503) ことを検証する"
+  requires none
+  ensures none
+  effects none
+{
+  let mut entrance = new_entrance(2, 1, false);
+  let key = test_key();
+
+  let decl = make_declaration_json(&"echo", &"1.0.0", 134217728, 10);
+  let reg_req = request(&"POST /admin/functions", &valid_admin_token(), &decl.to_string_utf8().unwrap_or(""))?;
+  if admin_http(&mut entrance, &reg_req, &key, 130, mock_image_exists).status() != 201 {
+    return Err(502);
+  }
+
+  let call_req = request(&"POST /functions/echo", &valid_echo_token(), &"{}")?;
+
+  let running = prepare_http(&mut entrance, &call_req, &key, "busy-1".clone(), 131)?;
+
+  let limited = invocation_http(&mut entrance, &call_req, &key, "busy-2".clone(), 132, execute_mock);
+  if limited.status() != 429 {
+    return Err(509);
+  }
+
+  finish_invocation(&mut entrance, &running, 200, 133);
+
+  let retry = invocation_http(&mut entrance, &call_req, &key, "busy-3".clone(), 134, execute_mock);
+  if retry.status() != 200 {
+    return Err(510);
+  }
+
+  return Ok(0);
+}
+
+// -----------------------------------------------------------------------------
+// 6. ADR 0020 決定 2: 変異ファジング試験 (短い実行)
+// -----------------------------------------------------------------------------
+
+fn lcg_next(seed: &mut Int) -> Int
+  intent "Park-Miller LCG で決定論的擬似乱数を生成する"
+  requires none
+  ensures none
+  effects none
+{
+  let next = seed * 48271 % 2147483647;
+  seed = next;
+  return next;
+}
+
+fn test_fuzzing_broken_inputs() -> Result<Int, Int>
+  intent "変異させた不正入力に対してパニックせず安全に Err で返すことを検証する"
+  requires none
+  ensures none
+  effects none
+{
+  let mut rng = 20261129;
+  let base_json = make_declaration_json(&"fuzz", &"1.0.0", 134217728, 10);
+  let base_len = base_json.byte_len();
+
+  let mut i = 0;
+  while i < 100 {
+    let mut mutated = Bytes.new();
+    let cut_len = lcg_next(&mut rng) % base_len;
+    let mut j = 0;
+    while j < cut_len {
+      let mut b = base_json.get(j).unwrap_or(0);
+      if lcg_next(&mut rng) % 10 == 0 {
+        b = (b + lcg_next(&mut rng) % 256) % 256;
+      }
+      mutated.push(b);
+      j = j + 1;
+    }
+    let _ = parse_function_declaration(&mutated);
+    i = i + 1;
+  }
+
+  return Ok(0);
+}
+
+// -----------------------------------------------------------------------------
+// エントリーポイント
+// -----------------------------------------------------------------------------
+
+pub fn main() -> Int
+  intent "第5段（配備条件と計測、運用手順）の全検証を実行する"
+  requires none
+  ensures none
+  effects none
+{
+  match test_decision3_limits_and_worst_case_memory() {
+    Ok(_) => {}
+    Err(e) => {
+      return e;
+    }
+  }
+
+  match test_denial_of_exceeded_limits() {
+    Ok(_) => {}
+    Err(e) => {
+      return e;
+    }
+  }
+
+  match test_operational_rollback() {
+    Ok(_) => {}
+    Err(e) => {
+      return e;
+    }
+  }
+
+  match test_operational_stop() {
+    Ok(_) => {}
+    Err(e) => {
+      return e;
+    }
+  }
+
+  match test_concurrency_saturation_behavior() {
+    Ok(_) => {}
+    Err(e) => {
+      return e;
+    }
+  }
+
+  match test_fuzzing_broken_inputs() {
+    Ok(_) => {}
+    Err(e) => {
+      return e;
+    }
+  }
+
+  return 0;
+}

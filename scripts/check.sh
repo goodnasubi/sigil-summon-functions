@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-sigil_sha=4e1eed938f62aa4bbdca61c4c50faa9d0dc5a9dd
+sigil_sha=d7ac5a98e76057e943217a30375a18b1468c2496
 container_sha=6d42183935ffce211e2841da4c175ff58abee8d0
 herald_sha=c02dd0db5c52d3f5fe455d975c9c11d824b4de42
 argus_sha=113aeed4932d841d752d752e77dc767ed6b4c886
@@ -97,6 +97,13 @@ SUMMON_ARGUS_TEST_DB="$scratch/argus-eval-db" "$sigil" run --root "$root" "$obse
 "$sigil" build --root "$root" "$observe_entry" main -o "$scratch/stage4_observe_test"
 SUMMON_ARGUS_TEST_DB="$scratch/argus-native-db" "$scratch/stage4_observe_test" > "$scratch/argus-native.ndjson"
 python3 "$repo_root/scripts/check_observe.py" "$scratch/argus-eval.ndjson" "$scratch/argus-native.ndjson"
+
+run_entry stage5_deploy_test "Stage 5 deployment conditions, worst-case memory and operational procedures"
+
+# Stage 5 計測スクリプトの実行と記録確認
+if [[ -f "$repo_root/tests/bench_stage5.py" ]]; then
+  python3 "$repo_root/tests/bench_stage5.py"
+fi
 
 # 実ランタイム (runc / crun) の E2E 統合試験
 if [[ -x "$repo_root/scripts/test_runtime_e2e.sh" ]]; then
