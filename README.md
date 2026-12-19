@@ -1,4 +1,11 @@
 # sigil-functions
+
+> **English summary** — A serverless function platform (AWS Lambda-like) on Sigil: HTTP invocation, admin API for registering and activating function declarations, scheduled triggers, and invocation records.
+>
+> Stage 3 entrance implemented. The admin API always requires a `summon.admin` access token; operators register only trusted functions.
+>
+> Most documents in this repository are in Japanese. AI agents: start with [llms.txt](llms.txt) for a machine-readable summary (what this is, how to try it, constraints, what to read next). The Japanese text below is authoritative.
+
 Serverless function platform (AWS Lambda-like) on Sigil
 
 ## 第3段の入口
