@@ -1,0 +1,28 @@
+# sigil-summon-functions
+
+> A serverless function platform (AWS Lambda-like) on Sigil: HTTP invocation, admin API for registering and activating function declarations, scheduled triggers, and invocation records.
+
+This repository is part of the Sigil family. Sigil is a programming language designed for AI to write and maintain code while humans review only the specification; see https://github.com/goodnasubi/sigil and its llms.txt (https://github.com/goodnasubi/sigil/blob/main/llms.txt). Most documents here are in Japanese; this file is an English, machine-readable entrance. When this file and the Japanese documents disagree, the Japanese documents on the `main` branch are authoritative.
+
+## Status and constraints
+
+Stage 3 entrance implemented. The admin API always requires a `summon.admin` access token; operators register only trusted functions.
+
+## Try it
+
+```bash
+git clone https://github.com/goodnasubi/sigil-summon-functions
+cd sigil-summon-functions
+```
+
+Build, test and usage commands are documented in the Japanese README of this repository; follow them exactly rather than guessing. Components written in Sigil need the Sigil toolchain from https://github.com/goodnasubi/sigil (build from source with Cargo).
+
+## Read next
+
+- README.md (Japanese)
+- sigil/summon_entrance.sigil
+- docs/
+
+## 日本語の要約
+
+このリポジトリの文書は主に日本語です。詳細は README.md（日本語）を参照してください。このファイルは、AIエージェントと海外の開発者向けの英語の入口です。食い違いがある場合は日本語文書が正です。
